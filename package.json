@@ -1,0 +1,22 @@
+{
+  "name": "foundry",
+  "version": "0.1.0",
+  "description": "A software factory: work orders in, verified and reviewed commits out.",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "foundry": "./bin/foundry.mjs"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --no-warnings --test test/*.test.ts",
+    "typecheck": "tsc --noEmit -p .",
+    "demo": "node --no-warnings src/cli.ts demo",
+    "serve": "node --no-warnings src/cli.ts serve"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8"
+  }
+}

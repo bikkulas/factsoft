@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+  <title>Foundry</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#board">Skip to line board</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
+        <path d="M3 20V10l5 3V10l5 3V6l3-2 3 2v14z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+        <path d="M7 20v-3M12 20v-3M17 20v-3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+      </svg>
+      <div class="brand-text">
+        <h1 id="factory-name">Foundry</h1>
+        <p class="brand-sub">
+          <span class="mono" id="factory-repo" aria-label="Repository"></span>
+          <span class="brand-branch mono" id="factory-branch" hidden></span>
+        </p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span class="conn" id="conn" data-state="connecting" role="status" aria-live="polite">
+        <span class="conn-dot" aria-hidden="true"></span>
+        <span id="conn-label">Connecting</span>
+      </span>
+      <button type="button" class="btn btn-primary" id="new-order-btn">
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <span>New work order</span>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <div class="banner" id="load-error" role="alert" hidden>
+      <span id="load-error-text"></span>
+      <button type="button" class="btn btn-small" id="load-retry">Retry</button>
+    </div>
+
+    <section aria-labelledby="metrics-heading">
+      <h2 class="visually-hidden" id="metrics-heading">Factory metrics</h2>
+      <dl class="metrics" id="metrics">
+        <div class="metric"><dt>Shipped</dt><dd id="m-shipped">–</dd><dd class="metric-sub" id="m-shipped-sub">&nbsp;</dd></div>
+        <div class="metric"><dt>In progress</dt><dd id="m-progress">–</dd><dd class="metric-sub" id="m-progress-sub">&nbsp;</dd></div>
+        <div class="metric"><dt>First-pass yield</dt><dd id="m-yield">–</dd><dd class="metric-sub">shipped without rework</dd></div>
+        <div class="metric"><dt>Avg cycle time</dt><dd id="m-cycle">–</dd><dd class="metric-sub">created to shipped</dd></div>
+        <div class="metric"><dt>Rework rate</dt><dd id="m-rework">–</dd><dd class="metric-sub">loops per finished order</dd></div>
+        <div class="metric"><dt>Cost</dt><dd id="m-cost">–</dd><dd class="metric-sub" id="m-cost-sub">&nbsp;</dd></div>
+      </dl>
+    </section>
+
+    <section aria-labelledby="board-heading" class="board-section">
+      <div class="section-head">
+        <h2 id="board-heading">Line</h2>
+        <p class="section-note" id="line-note"></p>
+      </div>
+      <div class="board" id="board" tabindex="-1"></div>
+      <p class="empty-hint" id="empty-hint" hidden>
+        No work orders yet. Submit one to start the line.
+      </p>
+    </section>
+  </main>
+
+  <dialog class="drawer" id="drawer" aria-labelledby="drawer-title">
+    <div class="drawer-inner">
+      <header class="drawer-head">
+        <div class="drawer-head-row">
+          <span class="mono order-id" id="drawer-id"></span>
+          <span id="drawer-status"></span>
+          <button type="button" class="icon-btn" id="drawer-close" aria-label="Close order details">
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <h2 id="drawer-title" tabindex="-1">Loading…</h2>
+        <dl class="facts" id="drawer-facts"></dl>
+      </header>
+
+      <div class="drawer-body" id="drawer-body">
+        <div class="banner banner-bad" id="drawer-error" role="alert" hidden></div>
+
+        <ol class="stepper" id="drawer-stepper" aria-label="Progress along the line"></ol>
+
+        <div class="actions" id="drawer-actions" hidden></div>
+
+        <section class="block" aria-labelledby="request-heading">
+          <h3 id="request-heading">Request</h3>
+          <pre class="prose" id="drawer-request" tabindex="0"></pre>
+        </section>
+
+        <details class="block feedback" id="drawer-feedback" hidden>
+          <summary>Feedback for the current rework</summary>
+          <pre class="output" id="drawer-feedback-text" tabindex="0"></pre>
+        </details>
+
+        <div class="tabs" role="tablist" aria-label="Order details">
+          <button type="button" role="tab" id="tab-timeline" aria-controls="panel-timeline" aria-selected="true">Timeline <span class="tab-count" id="count-timeline"></span></button>
+          <button type="button" role="tab" id="tab-diff" aria-controls="panel-diff" aria-selected="false" tabindex="-1">Diff</button>
+          <button type="button" role="tab" id="tab-events" aria-controls="panel-events" aria-selected="false" tabindex="-1">Events <span class="tab-count" id="count-events"></span></button>
+        </div>
+
+        <div role="tabpanel" id="panel-timeline" aria-labelledby="tab-timeline">
+          <ol class="timeline" id="timeline"></ol>
+          <p class="panel-empty" id="timeline-empty" hidden>No station runs yet. The order is waiting for a free slot.</p>
+        </div>
+
+        <div role="tabpanel" id="panel-diff" aria-labelledby="tab-diff" hidden>
+          <div class="diff-head">
+            <p class="diff-stats" id="diff-stats"></p>
+            <button type="button" class="btn btn-small" id="diff-refresh">Refresh</button>
+          </div>
+          <div class="diff" id="diff" tabindex="0" role="region" aria-label="Workspace diff"></div>
+          <p class="panel-empty" id="diff-empty" hidden></p>
+        </div>
+
+        <div role="tabpanel" id="panel-events" aria-labelledby="tab-events" hidden>
+          <label class="check"><input type="checkbox" id="events-logs"> Show agent log lines</label>
+          <ol class="events" id="events"></ol>
+          <p class="panel-empty" id="events-empty" hidden>No events recorded.</p>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="modal" id="new-dialog" aria-labelledby="new-title">
+    <form id="new-form" novalidate>
+      <header class="modal-head">
+        <h2 id="new-title">New work order</h2>
+        <button type="button" class="icon-btn" id="new-close" aria-label="Close dialog">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <div class="field">
+          <label for="new-order-title">Title</label>
+          <input type="text" id="new-order-title" name="title" maxlength="200" autocomplete="off" required
+                 aria-describedby="new-order-title-hint">
+          <p class="hint" id="new-order-title-hint">Short summary. It becomes the commit subject.</p>
+        </div>
+        <div class="field">
+          <label for="new-order-request">Request</label>
+          <textarea id="new-order-request" name="request" rows="8" required
+                    aria-describedby="new-order-request-hint"></textarea>
+          <p class="hint" id="new-order-request-hint">Describe what should change, in plain language. Agents see this text; reviewers judge the diff against it.</p>
+        </div>
+        <p class="form-error" id="new-error" role="alert" hidden></p>
+      </div>
+      <footer class="modal-foot">
+        <span class="hint kbd-hint"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> to submit</span>
+        <button type="button" class="btn" id="new-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="new-submit">Submit order</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+  <noscript><p class="noscript">The Foundry dashboard needs JavaScript.</p></noscript>
+</body>
+</html>
