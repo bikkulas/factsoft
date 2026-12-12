@@ -8,12 +8,14 @@
 // 404, and the app must simply carry on). A development (unpackaged) run never
 // checks.
 
+import { existsSync } from 'node:fs';
 import { dialog, shell } from 'electron';
 import type { BrowserWindow, MessageBoxOptions } from 'electron';
 import electronUpdater from 'electron-updater';
 import type { AppUpdater, ProgressInfo, UpdateInfo } from 'electron-updater';
 import {
-  CHECK_INTERVAL_MS, FIRST_CHECK_DELAY_MS, UPDATE_FEED, describeUpdateError, loadUpdateSettings, saveUpdateSettings,
+  CHECK_INTERVAL_MS, FIRST_CHECK_DELAY_MS, INSTALL_SETTLE_MS, UPDATE_FEED, createInstallGate, describeUpdateError,
+  loadUpdateSettings, saveUpdateSettings,
 } from './update-policy.ts';
 import type { UpdateSettings } from './update-policy.ts';
 import { EXTERNAL_LINKS } from './validate.ts';
@@ -44,6 +46,13 @@ export interface UpdateNotice {
 
 export interface WorkInProgress { count: number; name: string; demo: boolean }
 
+/**
+ * What "Restart to update" did: 'installing' = the installer was started and the app quits;
+ * 'busy' = a factory is being opened or closed, try again in a moment; 'declined' = the user
+ * kept the running orders; 'failed' = the installer could not be started (the app stays open).
+ */
+export type RestartOutcome = 'installing' | 'not-ready' | 'simulated' | 'busy' | 'declined' | 'failed';
+
 export interface UpdatesOptions {
   log: (message: string) => void;
   currentVersion: string;
@@ -54,10 +63,15 @@ export interface UpdatesOptions {
   /** A loopback feed for the update self-test (see update-policy.ts feedOverride), or null for GitHub. */
   feedUrl: string | null;
   workInProgress: () => WorkInProgress | null;
-  /** Asks about work in progress and stops the factory. False when the user chose to keep it running. */
-  prepareToQuit: () => Promise<boolean>;
+  /**
+   * Asks about work in progress and stops the factory. 'declined' when the user chose to keep it
+   * running, 'busy' when a factory is being opened or closed right now.
+   */
+  prepareToQuit: () => Promise<'ok' | 'declined' | 'busy'>;
   /** The installer could not be started after prepareToQuit: the app stays open. */
   installFailed: () => void;
+  /** Quits the app (after the installer has started). */
+  quit: () => void;
   /** The status changed (menu and window notice are refreshed). */
   changed: () => void;
 }
@@ -71,8 +85,10 @@ export interface Updates {
   checkManually(): Promise<void>;
   download(): Promise<void>;
   /** "Restart to update": asks about running orders, stops the factory, installs and starts the new version. */
-  restart(): Promise<void>;
+  restart(): Promise<RestartOutcome>;
   later(): void;
+  /** before-quit: true while the installer is being started (the quit waits; see InstallGate). */
+  holdQuit(): boolean;
   status(): UpdateStatus;
   notice(): UpdateNotice | null;
   settings(): UpdateSettings;
@@ -109,6 +125,13 @@ export function createUpdates(opts: UpdatesOptions): Updates {
   let installing = false;
   let lastLoggedPercent = -1;
   let updater: AppUpdater | null = null;
+  const gate = createInstallGate({
+    settleMs: INSTALL_SETTLE_MS,
+    quit: () => {
+      log('updater: the installer started; quitting');
+      opts.quit();
+    },
+  });
 
   const set = (patch: Partial<UpdateStatus>): void => {
     Object.assign(state, patch);
@@ -176,7 +199,8 @@ export function createUpdates(opts: UpdatesOptions): Updates {
       log(`updater: ${errorText(err).split('\n').slice(0, 3).join(' | ')}`);
       if (installing) {
         installing = false;
-        opts.installFailed();
+        // During the attempt the quit is held, so the app stays open and can say so.
+        if (gate.failed()) opts.installFailed();
       }
       if (state.phase !== 'ready') set({ phase: 'error', error: describeUpdateError(err) });
     });
@@ -286,17 +310,40 @@ export function createUpdates(opts: UpdatesOptions): Updates {
     }
   }
 
-  async function restart(): Promise<void> {
-    if (state.phase !== 'ready' || installing) return;
+  async function restart(): Promise<RestartOutcome> {
+    if (state.phase !== 'ready' || installing) return 'not-ready';
     if (simulated) {
       log('updater: restart requested for a simulated update (self-test): nothing to install');
-      return;
+      return 'simulated';
     }
-    if (!(await opts.prepareToQuit())) return;
+    const u = getUpdater();
+    // electron-updater would quit first and report a missing installer only afterwards.
+    const installer = (u as unknown as { installerPath?: string | null }).installerPath ?? null;
+    if (!installer || !existsSync(installer)) {
+      log(`updater: the downloaded installer is gone (${installer ?? 'no path'}); nothing was installed`);
+      opts.installFailed();
+      return 'failed';
+    }
+    const prepared = await opts.prepareToQuit();
+    if (prepared === 'busy') {
+      log('updater: "Restart to update" postponed: a factory is being opened or closed');
+      await ask({
+        type: 'info', title: 'Foundry', message: 'Foundry is still opening or closing a factory.',
+        detail: 'Try "Restart to update" again in a moment.', buttons: ['OK'], noLink: true,
+      });
+      return 'busy';
+    }
+    if (prepared === 'declined') {
+      log('updater: "Restart to update" declined: the work in progress keeps running');
+      return 'declined';
+    }
     log(`updater: restarting to install Foundry ${state.version ?? '?'}`);
     installing = true;
+    gate.begin();
     // Silent install (the one-click installer shows no window), then the new version starts.
-    getUpdater().quitAndInstall(true, true);
+    // The quit it asks for is held by the gate until the installer has had time to fail.
+    u.quitAndInstall(true, true);
+    return installing ? 'installing' : 'failed';
   }
 
   function later(): void {
@@ -336,6 +383,7 @@ export function createUpdates(opts: UpdatesOptions): Updates {
     download,
     restart,
     later,
+    holdQuit: () => gate.holdQuit(),
     status: () => ({ ...state }),
     notice,
     settings: () => ({ ...settings }),

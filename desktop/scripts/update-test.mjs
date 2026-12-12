@@ -113,9 +113,17 @@ function productVersion(exe) {
   return text ? text.replace(/^(\d+\.\d+\.\d+)\.0$/, '$1') : null;
 }
 
-function foundryProcesses() {
-  const text = powershell("Get-Process -Name Foundry -ErrorAction SilentlyContinue | ForEach-Object { $_.Id.ToString() + ' ' + $_.Path }");
-  return text ? text.split(/\r?\n/).filter(Boolean) : [];
+/** Running Foundry main processes (not Chromium's helper processes): id, executable and command line. */
+function foundryMainProcesses() {
+  const text = powershell("Get-CimInstance Win32_Process -Filter \"Name = 'Foundry.exe'\" | ForEach-Object { [pscustomobject]@{ id = $_.ProcessId; path = $_.ExecutablePath; commandLine = $_.CommandLine } } | ConvertTo-Json -Compress");
+  if (!text) return [];
+  let list;
+  try {
+    list = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  return (Array.isArray(list) ? list : [list]).filter((p) => p && !String(p.commandLine ?? '').includes('--type='));
 }
 
 function installerProcesses() {
@@ -355,7 +363,7 @@ const before = requests.length;
     fail(`[update] expected Foundry ${newFeed.version} to be downloaded, the outcome is "${r.outcome}" (${r.newVersion ?? 'no version'})${r.error ? `: ${r.error}` : ''}`);
   }
   if (r.dialogs !== 0) fail(`[update] the automatic check showed ${r.dialogs} dialog(s)`);
-  if (!r.installing) fail('[update] the app did not start the installer');
+  if (r.restart !== 'installing' || !r.installing) fail(`[update] "Restart to update" did not reach the installer: ${r.restart ?? 'no outcome'}`);
   if (!String(r.notice ?? '').includes(`Foundry ${newFeed.version} is ready`)) fail(`[update] the window's notice reads "${r.notice}"`);
   say(`[update] feed requests: ${requests.slice(before).join('; ')}`);
   if (!requests.slice(before).some((l) => l.startsWith(`GET /feed/${basename(newFeed.exe)} 200`))) fail('[update] the installer was never downloaded from the feed');
@@ -364,15 +372,22 @@ const before = requests.length;
   // 5. The installer replaces the app and starts the new version.
   await until(`the installed Foundry.exe to report ${newFeed.version}`, 300_000, () => productVersion(exe) === newFeed.version);
   step(`the installed Foundry.exe now reports ${newFeed.version}`);
-  const relaunch = await until('the new version to be started by the installer', 120_000, () => {
+  // The installer starts the new version itself, through its shortcut, with "--updated" (the
+  // test's environment does not reach it, so it runs normally): the installed exe must be
+  // running with that argument.
+  let seen = 'no Foundry.exe running';
+  const relaunch = await until(`Foundry ${newFeed.version} to be started by the installer with "--updated"`, 120_000, () => {
     const result = readResult(dir, newFeed.version, 'relaunch');
-    if (result) return { how: 'self-test (the installer passed the environment on)', result };
-    const running = foundryProcesses();
-    return running.length ? { how: `running: ${running.join(', ')}`, result: null } : null;
+    if (result?.startedByInstaller === true) return 'self-test (the installer passed the environment on)';
+    const main = foundryMainProcesses().find((p) => String(p.path ?? '').toLowerCase() === exe.toLowerCase());
+    if (!main) return null;
+    const now = `process ${main.id}: ${main.commandLine}`;
+    if (now !== seen) say(`[update] running: ${now}`);
+    seen = now;
+    return /(^|\s)--updated(\s|$)/.test(String(main.commandLine ?? '')) ? seen : null;
   });
-  summary.relaunch = relaunch.how;
-  if (relaunch.result && !relaunch.result.startedByInstaller) fail('[update] the new version was started without "--updated"');
-  step(`the installer started Foundry ${newFeed.version} again (${relaunch.how})`);
+  summary.relaunch = relaunch;
+  step(`the installer started the installed Foundry.exe (${newFeed.version}) with "--updated" (${relaunch})`);
   await until('the installer to finish', 120_000, () => installerProcesses().length === 0);
   killFoundry();
   await sleep(2000);

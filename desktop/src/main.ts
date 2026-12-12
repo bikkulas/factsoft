@@ -298,9 +298,10 @@ async function quitApp(): Promise<void> {
 }
 
 /** Before the update installer runs: ask about running orders, stop the factory, let the window close. */
-async function prepareToQuitForUpdate(): Promise<boolean> {
-  if (transition) return false;
-  if (!confirmStop('update')) return false;
+async function prepareToQuitForUpdate(): Promise<'ok' | 'declined' | 'busy'> {
+  // A factory is being opened or closed: the update module tells the user to try again in a moment.
+  if (transition) return 'busy';
+  if (!confirmStop('update')) return 'declined';
   transition = true;
   try {
     if (current) {
@@ -311,12 +312,17 @@ async function prepareToQuitForUpdate(): Promise<boolean> {
     transition = false;
   }
   closeAllowed = true;
-  return true;
+  return 'ok';
 }
 
+/** The installer did not start; the quit it asked for is held (see InstallGate), so the app stays open. */
 function updateInstallFailed(): void {
   closeAllowed = false;
-  if (SMOKE) return;
+  if (SMOKE) {
+    log('update smoke: the installer could not be started');
+    app.exit(1);
+    return;
+  }
   const options = {
     type: 'warning' as const, title: 'Foundry', message: 'The update could not be installed.',
     detail: `Foundry keeps running. Details are in ${logFile}. You can download the new version from the Releases page.`,
@@ -348,6 +354,10 @@ function setupUpdates(): Updates {
     },
     prepareToQuit: prepareToQuitForUpdate,
     installFailed: updateInstallFailed,
+    quit: () => {
+      closeAllowed = true;
+      app.quit();
+    },
     changed: () => {
       buildMenu();
       if (win && !win.isDestroyed()) win.webContents.send('update:changed');
@@ -627,6 +637,11 @@ if (!app.requestSingleInstanceLock()) {
 
   // Quit requested by the system (or a role): the window's close handler stops the factory first.
   app.on('before-quit', (event) => {
+    // "Restart to update" has just started the installer: the quit waits until it is known to have started.
+    if (updates?.holdQuit()) {
+      event.preventDefault();
+      return;
+    }
     if (closeAllowed || !current) return;
     event.preventDefault();
     void quitApp();

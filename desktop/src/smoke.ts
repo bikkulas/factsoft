@@ -92,6 +92,22 @@ export async function runSmoke(ctx: SmokeContext): Promise<number> {
     log(`smoke: ${text}`);
   };
   const page = <T>(code: string): Promise<T> => win.webContents.executeJavaScript(code, true) as Promise<T>;
+  /** A real (trusted) mouse click in the middle of the element, as the user would click. */
+  const mouseClick = async (selector: string): Promise<void> => {
+    const at = await page<{ x: number; y: number } | null>(`(() => {
+      const e = document.querySelector(${JSON.stringify(selector)});
+      if (!e) return null;
+      e.scrollIntoView({ block: 'center', inline: 'center' });
+      const r = e.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    if (!at) throw new Error(`nothing to click: ${selector}`);
+    win.focus();
+    win.webContents.focus();
+    win.webContents.sendInputEvent({ type: 'mouseMove', x: at.x, y: at.y });
+    win.webContents.sendInputEvent({ type: 'mouseDown', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+    win.webContents.sendInputEvent({ type: 'mouseUp', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+  };
   const screenshot = async (name: string): Promise<void> => {
     try {
       const image = await win.webContents.capturePage();
@@ -196,11 +212,18 @@ export async function runSmoke(ctx: SmokeContext): Promise<number> {
     }).catch((err: unknown) => { throw new Error(`${err instanceof Error ? err.message : String(err)}; it reads "${String(lastNotice)}"`); });
     if (!dashNotice.includes('Foundry 9.9.9 is ready')) throw new Error(`the dashboard's update notice reads "${dashNotice}"`);
     await screenshot('smoke-dashboard.png');
+    // The page's own script cannot press the notice's buttons: a scripted click does nothing.
     await page(`document.getElementById('foundry-update-later').click()`);
+    await sleep(1500);
+    if (ctx.updates.status().dismissed || (await page<string | null>(NOTICE_TEXT)) === null) {
+      throw new Error('a click by the page\'s script pressed the update notice\'s "Later" button');
+    }
+    // A real mouse click does.
+    await mouseClick('#foundry-update-later');
     await until('the update notice to go away after "Later"', PAGE_TIMEOUT_MS, async () => (await page<string | null>(NOTICE_TEXT)) === null);
     if (!ctx.updates.status().dismissed) throw new Error('"Later" did not reach the main process');
     result.updateNotice = { ...result.updateNotice, dashboard: dashNotice };
-    step('the dashboard shows the update notice too; "Later" hides it');
+    step('the dashboard shows the update notice too; a click by the page\'s script does nothing, a mouse click on "Later" hides it');
 
     // 7. The dashboard got its data with the window's cookie; a request without this launch's
     //    secret (any other program or user on this computer) gets nothing.
@@ -382,11 +405,15 @@ export async function runUpdateSmoke(ctx: UpdateSmokeContext): Promise<number | 
     log(`update smoke: FAILED: ${String(result.error)}`);
   }
   if (result.ok && result.outcome === 'ready' && process.env.FOUNDRY_SMOKE_UPDATE_INSTALL === '1') {
-    result.installing = true;
-    if (!write()) return 1;
     log(`update smoke: restarting into the installer of Foundry ${String(result.newVersion)}`);
-    await updates.restart();
-    return null;
+    // What "Restart to update" did; 'installing' only once quitAndInstall has started the installer.
+    const outcome = await updates.restart();
+    result.restart = outcome;
+    result.installing = outcome === 'installing';
+    if (!write()) return 1;
+    if (outcome === 'installing') return null;
+    log(`update smoke: "Restart to update" did not install: ${outcome}`);
+    return 1;
   }
   if (!write()) return 1;
   log(`update smoke: ${String(result.outcome)} (${result.ok ? 'done' : 'failed'})`);

@@ -497,8 +497,16 @@ with the browser mode and is not changed for the app.
   check (up to date / found / error in words from `describeUpdateError`,
   with a button to the Releases page). "Restart to update" (notice or menu):
   `confirmStop('update')` if orders are in progress, the normal factory stop,
-  then `quitAndInstall(isSilent, isForceRunAfter)`; if the installer cannot
-  be started the app stays open and says so. No `publisherName` (unsigned):
+  then `quitAndInstall(isSilent, isForceRunAfter)`. While a factory is being
+  opened or closed (`transition`) it is postponed with a short dialog
+  (outcome `busy`). electron-updater starts the installer without waiting
+  and quits on the next tick, so a failed start would be reported after the
+  quit had begun: an `InstallGate` (`update-policy.ts`) makes `before-quit`
+  wait `INSTALL_SETTLE_MS` (1.5 s) and then quits itself, unless the start
+  failed, in which case the app stays open and says so; a missing installer
+  file is caught before anything is stopped. The notice's buttons (drawn by
+  the preload in the page's DOM) ignore clicks with `isTrusted` false, so
+  the page's own script cannot press "Restart to update" or "Download". No `publisherName` (unsigned):
   integrity rests on the sha512 in `latest.yml` over HTTPS. The feed
   override `FOUNDRY_UPDATE_FEED` (generic provider) needs `FOUNDRY_SMOKE=1`
   and a loopback `http:` URL.
@@ -530,10 +538,16 @@ with the browser mode and is not changed for the app.
   `.github/workflows/release.yml` (tag `v*` or manual, `windows-latest`):
   core typecheck and tests, desktop typecheck, build, smoke test of
   `win-unpacked`, silent install with a check of what it created, smoke test
-  of the installed app, the update test, then `gh release create/upload` of
-  the installer, its `.blockmap` and `latest.yml` with the built-in token;
-  these, logs, smoke results and screenshots are also uploaded as workflow
-  artifacts. `latest.yml`'s `path`/`url` must equal the uploaded file name
+  of the installed app, the update test, all with a read-only token and
+  `persist-credentials: false`; the installer, its `.blockmap` and
+  `latest.yml`, logs, smoke results and screenshots are uploaded as workflow
+  artifacts. A separate `publish` job (`needs`, `contents: write`, ubuntu,
+  no checkout, no npm) downloads the three files and runs `gh release
+  create` (`--prerelease --latest=false` for a version with a pre-release
+  part, from `release-version.mjs`); it fails if the tag exists at another
+  commit than `GITHUB_SHA` or the release already has assets (no
+  `--clobber`). The concurrency group is the tag, so a tag push and a manual
+  run of the same tag never publish side by side. `latest.yml`'s `path`/`url` must equal the uploaded file name
   (`nsis.artifactName`, `Foundry-Setup-${version}.${ext}`, no spaces), which
   the workflow and the update test check. The update test (also a job of
   `ci.yml`): builds V+1 with `-c.extraMetadata.version` into
@@ -542,9 +556,13 @@ with the browser mode and is not changed for the app.
   recent factory into `%APPDATA%\Foundry`, then runs the installed app's
   update mode against a 404 feed and against GitHub (quiet, usable),
   against the local feed with install (downloads, restarts into the
-  installer), waits for `Foundry.exe`'s ProductVersion to become V+1 and the
-  installer to start it, and runs it once more: version V+1, nothing newer,
-  the recent factory still there.
+  installer; the self-test records `restart: 'installing'` only once
+  `quitAndInstall` ran), waits for `Foundry.exe`'s ProductVersion to become
+  V+1 and for the installed exe to run with `--updated` (Win32_Process
+  ExecutablePath and CommandLine, helper processes excluded), and runs it
+  once more: version V+1, nothing newer, the recent factory still there. The
+  ordinary smoke test checks that a scripted `.click()` on the notice's
+  "Later" does nothing and a real mouse click (`sendInputEvent`) works.
 
 ## Tests (`test/`)
 

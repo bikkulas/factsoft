@@ -87,3 +87,56 @@ export function describeUpdateError(err: unknown): string {
   const first = text.split('\n')[0].trim().slice(0, 200);
   return `Foundry could not check for updates: ${first || 'unknown error'}.`;
 }
+
+/** How long "Restart to update" holds the quit after starting the installer, so a failed start can still be reported. */
+export const INSTALL_SETTLE_MS = 1500;
+
+/**
+ * The quit that follows "Restart to update". electron-updater starts the
+ * installer without waiting for it and quits on the next turn of the event
+ * loop; an installer that fails to start (removed or locked by an antivirus)
+ * is reported only afterwards. The gate holds every quit while the installer
+ * is starting; when the start did not fail within `settleMs` it quits for good,
+ * and when it failed, the app keeps running (and says so) instead of
+ * disappearing without an update.
+ */
+export interface InstallGate {
+  /** quitAndInstall is about to be called. */
+  begin(): void;
+  /** The installer could not be started. True when this was during an install attempt (the app stays open). */
+  failed(): boolean;
+  /** A quit is requested (before-quit): true = prevent it, for now. */
+  holdQuit(): boolean;
+  /** 'idle' | 'starting' | 'failed' | 'quitting' */
+  state(): 'idle' | 'starting' | 'failed' | 'quitting';
+}
+
+export function createInstallGate(opts: {
+  settleMs: number;
+  quit: () => void;
+  setTimer?: (fn: () => void, ms: number) => void;
+}): InstallGate {
+  const setTimer = opts.setTimer ?? ((fn, ms) => { setTimeout(fn, ms); });
+  let state: 'idle' | 'starting' | 'failed' | 'quitting' = 'idle';
+  return {
+    begin(): void {
+      if (state === 'starting' || state === 'quitting') return;
+      state = 'starting';
+      setTimer(() => {
+        if (state === 'starting') {
+          state = 'quitting';
+          opts.quit();
+        } else if (state === 'failed') {
+          state = 'idle';
+        }
+      }, opts.settleMs);
+    },
+    failed(): boolean {
+      if (state !== 'starting') return false;
+      state = 'failed';
+      return true;
+    },
+    holdQuit: () => state === 'starting' || state === 'failed',
+    state: () => state,
+  };
+}

@@ -5,8 +5,17 @@ name: Release
 # build), and publishes it:
 # - pushing a tag "v1.2.3" builds version 1.2.3 and attaches
 #   Foundry-Setup-1.2.3.exe, its .blockmap and latest.yml (what installed apps
-#   read to find the update) to the GitHub Release of that tag;
+#   read to find the update) to a new GitHub Release of that tag;
+#   "v1.2.3-beta.1" becomes a GitHub pre-release, which installed apps do not take;
 # - a manual run builds and tests only, unless a tag is typed in.
+#
+# Every installed copy installs what this workflow publishes, so the token
+# that can write releases never meets the build: the build job (npm install,
+# electron-builder, tests, the app itself) gets a read-only token that is not
+# kept in .git/config; only the small publish job can write, and it runs no
+# code from the repository or from npm. A release that already has an
+# installer is never changed (no re-upload over a version users may be
+# downloading), and a tag is only ever published with the commit it points to.
 on:
   push:
     tags: ['v*']
@@ -18,10 +27,11 @@ on:
         default: ''
 
 permissions:
-  contents: write   # create the release and upload the installer (built-in GITHUB_TOKEN)
+  contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  # One run per tag, however it was started (tag push or manual run).
+  group: release-${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -29,10 +39,19 @@ jobs:
     name: Windows installer
     runs-on: windows-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
     env:
       RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -157,35 +176,67 @@ jobs:
             update-test-out/*/update-*.json
           if-no-files-found: ignore
 
-      # Only after every check above passed.
-      - name: Publish the GitHub Release
-        if: steps.version.outputs.publish == 'true'
+  # Only after every check of the build job passed. Writes the release with the
+  # built-in token; downloads the three files and runs gh, nothing else.
+  publish:
+    name: Publish the GitHub Release
+    needs: windows-installer
+    if: needs.windows-installer.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Foundry-Setup-${{ needs.windows-installer.outputs.version }}
+          path: release
+
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-          VERSION: ${{ steps.version.outputs.version }}
-          INSTALLER: ${{ steps.installer.outputs.file }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.windows-installer.outputs.tag }}
+          VERSION: ${{ needs.windows-installer.outputs.version }}
+          PRERELEASE: ${{ needs.windows-installer.outputs.prerelease }}
         run: |
-          $notes = @"
-          **Foundry $env:VERSION for Windows** (64-bit, Windows 10 and 11)
+          set -euo pipefail
+          exe="Foundry-Setup-$VERSION.exe"
+          for f in "$exe" "$exe.blockmap" latest.yml; do
+            if [ ! -f "release/$f" ]; then
+              echo "::error title=Release not published::release/$f is missing from the build artifact"; exit 1
+            fi
+          done
+          if ! grep -qxF "path: $exe" release/latest.yml; then
+            echo "::error title=Release not published::latest.yml does not name $exe"; exit 1
+          fi
+          # The tag, if it exists already, must point to the commit that was built and tested.
+          if tag_commit=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha 2>/dev/null); then
+            if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+              echo "::error title=Release not published::$TAG points to $tag_commit, but this run built $GITHUB_SHA. Run the workflow from the tag (or push the tag) instead."
+              exit 1
+            fi
+          fi
+          # A release that already has files keeps them: no new build over a shipped version.
+          if assets=$(gh release view "$TAG" --json assets --jq '.assets | length' 2>/dev/null); then
+            if [ "$assets" != "0" ]; then
+              echo "::error title=Release not published::the release $TAG already has $assets file(s); publish a new version instead of replacing them"
+              exit 1
+            fi
+            gh release upload "$TAG" "release/$exe" "release/$exe.blockmap" release/latest.yml
+          else
+            cat > release-notes.md <<NOTES
+          **Foundry $VERSION for Windows** (64-bit, Windows 10 and 11)
 
-          1. Download **Foundry-Setup-$env:VERSION.exe** below and double-click it. It installs for your user only (no administrator rights) and starts Foundry.
+          1. Download **$exe** below and double-click it. It installs for your user only (no administrator rights) and starts Foundry.
           2. The installer is not code-signed, so Windows may show "Windows protected your PC". Choose **More info**, then **Run anyway**.
           3. "Try the demo" needs only [Git for Windows](https://git-scm.com/download/win). To work on your own repositories, also install [Claude Code](https://claude.com/claude-code) and sign in.
 
           Foundry 0.1.2 and later update themselves from this page: they find a new release, download it in the background and offer "Restart to update".
-          "@
-          $notes | Set-Content -Path release-notes.md -Encoding utf8
-          # latest.yml names the installer by this exact file name and carries its sha512.
-          $assets = @($env:INSTALLER, "$env:INSTALLER.blockmap", "desktop/dist/latest.yml")
-          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:TAG @assets --clobber --repo $env:GITHUB_REPOSITORY
-          } else {
-            gh release create $env:TAG @assets --title "Foundry $env:VERSION" --notes-file release-notes.md --target $env:GITHUB_SHA --repo $env:GITHUB_REPOSITORY
-          }
-          if ($LASTEXITCODE -ne 0) {
-            Write-Output "::error title=Release not published::gh exited with code $LASTEXITCODE while publishing $env:TAG"
-            exit 1
-          }
-          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json url,assets --jq '.url, (.assets[] | .name + "  " + .url)'
+          NOTES
+            flags=()
+            if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease --latest=false); fi
+            gh release create "$TAG" "release/$exe" "release/$exe.blockmap" release/latest.yml \
+              --title "Foundry $VERSION" --notes-file release-notes.md --target "$GITHUB_SHA" "${flags[@]}"
+          fi
+          gh release view "$TAG" --json url,isPrerelease,assets --jq '.url, "pre-release: \(.isPrerelease)", (.assets[] | .name + "  " + .url)'

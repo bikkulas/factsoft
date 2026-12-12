@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, win32 } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { configPath, dbPath } from '../src/config.ts';
 import { TOKEN_COOKIE } from '../src/server.ts';
 import { Store } from '../src/store.ts';
@@ -18,8 +19,8 @@ import {
   saveWindowState, withRecent, withTrusted, withoutRecent,
 } from '../desktop/src/state.ts';
 import {
-  CHECK_INTERVAL_MS, DEFAULT_UPDATE_SETTINGS, FIRST_CHECK_DELAY_MS, UPDATE_FEED, describeUpdateError, feedOverride,
-  loadUpdateSettings, saveUpdateSettings,
+  CHECK_INTERVAL_MS, DEFAULT_UPDATE_SETTINGS, FIRST_CHECK_DELAY_MS, INSTALL_SETTLE_MS, UPDATE_FEED, createInstallGate,
+  describeUpdateError, feedOverride, loadUpdateSettings, saveUpdateSettings,
 } from '../desktop/src/update-policy.ts';
 import {
   IpcArgumentError, externalLinkArg, isWebLink, navigationAllowed, noArgs, openOptionsArg, repoPathArg, sameFileUrl,
@@ -166,6 +167,72 @@ test('updates: errors in plain words', () => {
   assert.match(describeUpdateError(new Error('sha512 checksum mismatch, expected abc, got def')), /did not match its published checksum/);
   assert.match(describeUpdateError(new Error('HttpError: 403 Forbidden rate limit exceeded')), /too many requests/);
   assert.equal(describeUpdateError('something odd\nstack'), 'Foundry could not check for updates: something odd.');
+});
+
+test('updates: a failed installer start keeps the app open; a started one quits after the settle time', () => {
+  assert.ok(INSTALL_SETTLE_MS >= 500 && INSTALL_SETTLE_MS <= 5000);
+  const timers: (() => void)[] = [];
+  let quits = 0;
+  const gate = createInstallGate({ settleMs: INSTALL_SETTLE_MS, quit: () => { quits++; }, setTimer: (fn) => { timers.push(fn); } });
+  assert.equal(gate.holdQuit(), false, 'an ordinary quit is never held');
+  assert.equal(gate.failed(), false, 'an error outside an install attempt is not an install failure');
+
+  // The installer starts: electron-updater's quit is held, then the gate quits by itself.
+  gate.begin();
+  assert.equal(gate.holdQuit(), true);
+  timers.shift()?.();
+  assert.equal(quits, 1);
+  assert.equal(gate.state(), 'quitting');
+  assert.equal(gate.holdQuit(), false, 'the quit of the gate itself goes through');
+  assert.equal(gate.failed(), false, 'a failure reported after quitting cannot keep the app');
+
+  // The installer fails to start, before or after electron-updater asks to quit: the app stays.
+  const timers2: (() => void)[] = [];
+  let quits2 = 0;
+  const gate2 = createInstallGate({ settleMs: 10, quit: () => { quits2++; }, setTimer: (fn) => { timers2.push(fn); } });
+  gate2.begin();
+  assert.equal(gate2.failed(), true);
+  assert.equal(gate2.holdQuit(), true, 'the quit electron-updater asks for after the failure is held');
+  timers2.shift()?.();
+  assert.equal(quits2, 0, 'nothing quits after a failed start');
+  assert.equal(gate2.state(), 'idle');
+  assert.equal(gate2.holdQuit(), false, 'the user can quit normally afterwards');
+  // A second attempt works like the first.
+  gate2.begin();
+  timers2.shift()?.();
+  assert.equal(quits2, 1);
+});
+
+test('release: version tags; a pre-release tag is published as a GitHub pre-release', async () => {
+  const mod = await import(pathToFileURL(join(import.meta.dirname, '..', 'scripts', 'release-version.mjs')).href) as {
+    parseReleaseTag: (tag: string) => { version: string; prerelease: boolean } | null;
+  };
+  assert.deepEqual(mod.parseReleaseTag('v1.2.3'), { version: '1.2.3', prerelease: false });
+  assert.deepEqual(mod.parseReleaseTag('v0.2.0-beta.1'), { version: '0.2.0-beta.1', prerelease: true });
+  for (const bad of ['1.2.3', 'v1.2', 'v1.2.3-', 'v1.2.3 ', 'v1.2.3\nx', 'release']) assert.equal(mod.parseReleaseTag(bad), null, bad);
+
+  const yml = readFileSync(join(import.meta.dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
+  const jobs = yml.slice(yml.indexOf('\njobs:'));
+  const build = jobs.slice(0, jobs.indexOf('\n  publish:'));
+  const publish = jobs.slice(jobs.indexOf('\n  publish:'));
+  // The token that can write releases never meets the build (npm install, electron-builder, the app).
+  assert.match(yml.slice(0, yml.indexOf('\njobs:')), /\npermissions:\n {2}contents: read\n/);
+  assert.doesNotMatch(build, /contents: write/);
+  assert.match(build, /actions\/checkout@v4\n {8}with:\n {10}persist-credentials: false/);
+  assert.doesNotMatch(build, /gh release|GH_TOKEN/);
+  assert.match(publish, /needs: windows-installer/);
+  assert.match(publish, /contents: write/);
+  assert.doesNotMatch(publish, /actions\/checkout|npm |node /);
+  // Pre-releases are marked, shipped releases are never replaced, and a tag is published with its own commit.
+  assert.match(publish, /--prerelease --latest=false/);
+  assert.doesNotMatch(publish, /--clobber/);
+  assert.match(publish, /commits\/\$TAG/);
+  assert.match(yml, /group: release-\$\{\{ github\.ref_type == 'tag' && github\.ref_name \|\| inputs\.tag \|\| github\.ref \}\}/);
+});
+
+test('update notice: only a real click of the user presses its buttons, not the page\'s script', () => {
+  const preload = readFileSync(join(import.meta.dirname, '..', 'desktop', 'src', 'preload.ts'), 'utf8');
+  assert.match(preload, /addEventListener\('click', \(event\) => \{\n\s*if \(!event\.isTrusted\) return;/);
 });
 
 test('window state: restored when it is still on a screen, otherwise only the size', () => {

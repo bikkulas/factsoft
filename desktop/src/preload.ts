@@ -22,7 +22,10 @@ function setupUpdateNotice(): void {
       border: primary ? '1px solid #4f9d69' : '1px solid #5b6660',
       background: primary ? '#3d8a57' : 'transparent', color: '#f3f5f2',
     });
-    b.addEventListener('click', () => {
+    // Only a real click or key press of the user: the page's own script shares this DOM and
+    // could otherwise press "Restart to update" (or "Download") by calling .click().
+    b.addEventListener('click', (event) => {
+      if (!event.isTrusted) return;
       b.disabled = true;
       ipcRenderer.invoke(channel).catch(() => { /* the main process logs it */ }).finally(() => {
         b.disabled = false;

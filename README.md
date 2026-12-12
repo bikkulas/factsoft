@@ -105,8 +105,10 @@ From version 0.1.2 on, the Windows app keeps itself up to date.
   **Later**. Restart stops the open factory (if work orders are running, the
   notice says so and Foundry asks first; they continue from the same station
   when you open the factory again), installs the new version without any
-  installer window and starts it. **Later** hides the notice; the update is
-  then installed when you quit Foundry.
+  installer window and starts it. (While a factory is still being opened or
+  closed, Restart says so and asks you to try again in a moment; if the
+  installer cannot be started, Foundry stays open and says so.) **Later**
+  hides the notice; the update is then installed when you quit Foundry.
 - **Preferences.** **Help > Download Updates Automatically** (on by default)
   can be turned off; the notice then offers **Download** instead. The
   preferences live in `%APPDATA%\Foundry\update-settings.json`
@@ -299,7 +301,16 @@ JSON; errors are `{ "error": "..." }`.
   altered download, but not a bad release: whoever can publish releases on
   the repository can publish a matching `latest.yml`, so the repository's
   write access and its release workflow are what an update ultimately
-  trusts. The app holds no token. `FOUNDRY_UPDATE_FEED` (a local feed for the
+  trusts. The release workflow keeps that write access away from the build:
+  the job that installs npm packages, builds and runs the app has a
+  read-only token (not kept in `.git/config`), and a separate publish job
+  with write access only downloads the tested files and runs `gh`. It never
+  replaces the files of a release that already has them, publishes a tag
+  only with the commit the tag points to, and marks a tag like
+  `v1.2.3-beta.1` as a GitHub pre-release, which installed apps do not take.
+  The update notice is drawn by the app into the page; its buttons react to
+  a real click or key press only, not to a click made by the page's own
+  script. The app holds no token. `FOUNDRY_UPDATE_FEED` (a local feed for the
   automated update test) is honoured only together with `FOUNDRY_SMOKE=1`
   and only for an `http://127.0.0.1` URL: otherwise anyone who can set an
   environment variable for your user could point the updater at a server of
@@ -439,9 +450,15 @@ installs the installer silently and runs the smoke test again against the
 installed app (the smoke test runs the demo, checks that the API refuses a
 request without the launch secret, and opens a repository with foreign
 factory settings through the confirmation dialog, and shows the update
-notice), then runs the update test, and only then attaches
-`Foundry-Setup-1.2.3.exe`, `Foundry-Setup-1.2.3.exe.blockmap` and
-`latest.yml` to the GitHub Release of the tag. `latest.yml` is what installed
+notice), then runs the update test. Only then does a separate publish job
+(the only one with write access; it runs no npm install and no code from
+the repository) attach `Foundry-Setup-1.2.3.exe`,
+`Foundry-Setup-1.2.3.exe.blockmap` and `latest.yml` to a new GitHub Release
+of the tag. A tag with a pre-release part (`v1.2.3-beta.1`) becomes a GitHub
+pre-release. The publish job refuses a release that already has files (a
+shipped version is never rebuilt in place: publish a new version) and a tag
+that points to another commit than the one built (run the workflow from the
+tag, or push the tag). `latest.yml` is what installed
 apps read; it names the installer by exactly that file name and carries its
 SHA-512. A manual run without a tag builds and tests only; the installer
 files are a workflow artifact either way. Failures are published as
@@ -456,6 +473,9 @@ profile. It then starts the installed app in its update self-test
 (`FOUNDRY_SMOKE=1 FOUNDRY_SMOKE_MODE=update`): against a feed that answers
 404 and against GitHub it must stay quiet (no dialog) and usable; against the
 local feed (`FOUNDRY_UPDATE_FEED`) it must find, download and verify the new
-version, show the notice and restart into the installer. The test passes when
-the installed `Foundry.exe` reports the new version, the new version runs,
-finds nothing newer, and still lists the recent factory.
+version, show the notice and restart into the installer ("Restart to update"
+must report that it started the installer). The test passes when the
+installed `Foundry.exe` reports the new version, the installer has started
+that installed `Foundry.exe` again with `--updated` (read from the running
+process's command line), and the new version, run once more, finds nothing
+newer and still lists the recent factory.
