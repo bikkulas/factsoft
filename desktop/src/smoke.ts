@@ -17,7 +17,8 @@ import { canonicalPath, removePath } from '../../src/platform.ts';
 import { Store } from '../../src/store.ts';
 import type { RunningFactory } from './factories.ts';
 import { checkPrereqs } from './prereqs.ts';
-import { saveRecents } from './state.ts';
+import { loadRecents, saveRecents } from './state.ts';
+import type { Updates } from './updates.ts';
 
 export interface SmokeContext {
   window: BrowserWindow;
@@ -26,6 +27,8 @@ export interface SmokeContext {
   /** The app's list of recent factories (the self-test puts a repository of its own on it). */
   recentsFile: string;
   currentFactory: () => RunningFactory | null;
+  /** The update notice is checked with a simulated download (nothing is fetched). */
+  updates: Updates;
 }
 
 interface SmokeResult {
@@ -39,10 +42,14 @@ interface SmokeResult {
   orders: Array<{ id: string; title: string; status: string; station: string | null; reworkCount: number; commit: string | null; error: string | null }>;
   dashboard: Record<string, unknown> | null;
   screenshots: string[];
+  updateNotice: Record<string, unknown> | null;
 }
 
 const DEMO_TIMEOUT_MS = 240_000;
 const PAGE_TIMEOUT_MS = 30_000;
+
+/** The update notice's text in the page, or null when there is none. */
+const NOTICE_TEXT = `(() => { const n = document.getElementById('foundry-update'); return n && !n.hidden ? n.innerText.replace(/\\s+/g, ' ').trim() : null; })()`;
 
 const sleep = (ms: number): Promise<void> => new Promise((done) => { setTimeout(done, ms); });
 
@@ -78,6 +85,7 @@ export async function runSmoke(ctx: SmokeContext): Promise<number> {
     orders: [],
     dashboard: null,
     screenshots: [],
+    updateNotice: null,
   };
   const step = (text: string): void => {
     result.steps.push(text);
@@ -129,6 +137,16 @@ export async function runSmoke(ctx: SmokeContext): Promise<number> {
     step('launcher loaded; "Try the demo" is available');
     await screenshot('smoke-launcher.png');
 
+    // 3b. The update notice (a simulated download: nothing is fetched or installed).
+    ctx.updates.simulateReady('9.9.9');
+    const notice = await until('the update notice on the launcher', PAGE_TIMEOUT_MS, () => page<string | null>(NOTICE_TEXT));
+    if (!notice.includes('Foundry 9.9.9 is ready') || !notice.includes('Restart to update') || !notice.includes('Later')) {
+      throw new Error(`the update notice reads "${notice}"`);
+    }
+    result.updateNotice = { launcher: notice };
+    step(`launcher shows the update notice: "${notice}"`);
+    await screenshot('smoke-update-launcher.png');
+
     // 4. Start the demo the way a user does.
     await page(`document.getElementById('demo-btn').click()`);
     const factory = await until('the demo factory to start', PAGE_TIMEOUT_MS, () => ctx.currentFactory());
@@ -170,7 +188,19 @@ export async function runSmoke(ctx: SmokeContext): Promise<number> {
     if (dashboard.backButton !== true) throw new Error('the dashboard has no "All factories" button');
     if (dashboard.bridge !== 'undefined') throw new Error('the dashboard page was given the launcher API');
     step(`dashboard shows "${String(dashboard.name)}" with ${String(dashboard.shipped)} shipped`);
+    // Once nothing is running any more, the notice no longer warns about running orders.
+    let lastNotice: string | null = null;
+    const dashNotice = await until('the update notice on the dashboard, without a warning about running orders', PAGE_TIMEOUT_MS, async () => {
+      lastNotice = await page<string | null>(NOTICE_TEXT);
+      return lastNotice !== null && !lastNotice.includes('running') ? lastNotice : null;
+    }).catch((err: unknown) => { throw new Error(`${err instanceof Error ? err.message : String(err)}; it reads "${String(lastNotice)}"`); });
+    if (!dashNotice.includes('Foundry 9.9.9 is ready')) throw new Error(`the dashboard's update notice reads "${dashNotice}"`);
     await screenshot('smoke-dashboard.png');
+    await page(`document.getElementById('foundry-update-later').click()`);
+    await until('the update notice to go away after "Later"', PAGE_TIMEOUT_MS, async () => (await page<string | null>(NOTICE_TEXT)) === null);
+    if (!ctx.updates.status().dismissed) throw new Error('"Later" did not reach the main process');
+    result.updateNotice = { ...result.updateNotice, dashboard: dashNotice };
+    step('the dashboard shows the update notice too; "Later" hides it');
 
     // 7. The dashboard got its data with the window's cookie; a request without this launch's
     //    secret (any other program or user on this computer) gets nothing.
@@ -275,3 +305,91 @@ export async function runSmoke(ctx: SmokeContext): Promise<number> {
   log(`smoke: ${result.ok ? 'PASSED' : 'FAILED'} in ${result.durationMs} ms`);
   return result.ok ? 0 : 1;
 }
+
+// ------------------------------------------------------------ update test
+
+export interface UpdateSmokeContext {
+  window: BrowserWindow;
+  log: (message: string) => void;
+  resultFile: string;
+  recentsFile: string;
+  userData: string;
+  updates: Updates;
+}
+
+const UPDATE_TIMEOUT_MS = 300_000;
+
+/**
+ * FOUNDRY_SMOKE=1 FOUNDRY_SMOKE_MODE=update (driven by scripts/update-test.mjs):
+ * runs the automatic update check against the feed (FOUNDRY_UPDATE_FEED, or
+ * GitHub without it), waits until it settles, and writes what happened to
+ * update-<version>.json next to FOUNDRY_SMOKE_RESULT: the version running,
+ * the outcome, the dialogs shown (an automatic check must show none), the
+ * recent factories it finds and whether it was started by the installer
+ * ("--updated"). With FOUNDRY_SMOKE_UPDATE_INSTALL=1 and a downloaded update it
+ * then restarts into the installer the way "Restart to update" does. Returns
+ * the exit code, or null when the app is quitting into the installer.
+ */
+export async function runUpdateSmoke(ctx: UpdateSmokeContext): Promise<number | null> {
+  const { log, updates } = ctx;
+  const status0 = updates.status();
+  const file = join(dirname(ctx.resultFile), `update-${status0.current}.json`);
+  const result: Record<string, unknown> = {
+    ok: false,
+    version: status0.current,
+    startedByInstaller: process.argv.includes('--updated'),
+    argv: process.argv.slice(1),
+    userData: ctx.userData,
+    recents: loadRecents(ctx.recentsFile),
+    outcome: null,
+    newVersion: null,
+    error: null,
+    dialogs: 0,
+    windowUsable: false,
+    installing: false,
+  };
+  const write = (): boolean => {
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, `${JSON.stringify(result, null, 2)}\n`);
+      return true;
+    } catch (err) {
+      log(`update smoke: cannot write ${file}: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  };
+  try {
+    log(`update smoke: Foundry ${status0.current}, started by the installer: ${String(result.startedByInstaller)}`);
+    if (!updates.enabled) throw new Error('updates are disabled in this run (not a packaged app?)');
+    await updates.checkAutomatically();
+    const settled = await until('the update check to settle', UPDATE_TIMEOUT_MS, () => {
+      const s = updates.status();
+      return s.phase === 'none' || s.phase === 'ready' || s.phase === 'error' || s.phase === 'disabled' ? s : null;
+    });
+    result.outcome = settled.phase;
+    result.newVersion = settled.version;
+    result.error = settled.error;
+    result.dialogs = settled.dialogs;
+    // Whatever the feed said, the window is still there and answers.
+    result.windowUsable = await ctx.window.webContents.executeJavaScript(
+      `location.protocol === 'file:' && document.body.dataset.ready === 'true'`, true).catch(() => false) as boolean;
+    if (settled.phase === 'ready') {
+      result.notice = await ctx.window.webContents.executeJavaScript(NOTICE_TEXT, true).catch(() => null) as unknown;
+    }
+    result.ok = true;
+  } catch (err) {
+    result.error = err instanceof Error ? err.message : String(err);
+    log(`update smoke: FAILED: ${String(result.error)}`);
+  }
+  if (result.ok && result.outcome === 'ready' && process.env.FOUNDRY_SMOKE_UPDATE_INSTALL === '1') {
+    result.installing = true;
+    if (!write()) return 1;
+    log(`update smoke: restarting into the installer of Foundry ${String(result.newVersion)}`);
+    await updates.restart();
+    return null;
+  }
+  if (!write()) return 1;
+  log(`update smoke: ${String(result.outcome)} (${result.ok ? 'done' : 'failed'})`);
+  return result.ok ? 0 : 1;
+}
+

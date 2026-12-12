@@ -7,3 +7,6 @@ desktop/build
 desktop/dist
 desktop/smoke-out
 /smoke-out
+desktop/dist-update-test
+/update-test-out
+desktop/update-test-out

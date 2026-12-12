@@ -59,3 +59,78 @@ jobs:
       - name: Report failures as annotations
         if: failure()
         run: node scripts/ci-annotate.mjs "${{ matrix.os }} node ${{ matrix.node }}" --failures test-failures.jsonl --log typecheck.log --log test.log
+
+  # The Windows app as a user gets it: build the installer, install it, let the
+  # installed app test itself, then update it to a newer build served from
+  # 127.0.0.1 (desktop/scripts/update-test.mjs). The same steps run in
+  # release.yml before anything is published.
+  desktop-windows:
+    name: desktop (windows-latest) installer, smoke and update test
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+
+      - name: Git identity for the demo
+        run: |
+          git config --global user.name "Foundry CI"
+          git config --global user.email "ci@foundry.invalid"
+          git config --global init.defaultBranch main
+
+      - name: Install (core)
+        run: npm ci
+
+      - name: Install (desktop)
+        id: desktop_install
+        run: node scripts/ci-run.mjs desktop-install.log npm --prefix desktop ci
+
+      - name: Typecheck (desktop)
+        id: desktop_typecheck
+        run: node scripts/ci-run.mjs desktop-typecheck.log npm --prefix desktop run typecheck
+
+      - name: Build the installer
+        id: build
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: node scripts/ci-run.mjs desktop-build.log npm --prefix desktop run dist
+
+      - name: Report desktop build failures as annotations
+        if: failure() && (steps.desktop_install.outcome == 'failure' || steps.desktop_typecheck.outcome == 'failure' || steps.build.outcome == 'failure')
+        run: node scripts/ci-annotate.mjs "ci windows desktop" --log desktop-install.log --log desktop-typecheck.log --log desktop-build.log
+
+      - name: Install it (silent, per user)
+        id: install
+        run: |
+          $installer = Get-ChildItem desktop/dist -Filter 'Foundry-Setup-*.exe' | Select-Object -First 1
+          node desktop/scripts/install-check.mjs $installer.FullName
+
+      - name: Smoke test (installed app)
+        run: node desktop/scripts/smoke.mjs --app "${{ steps.install.outputs.exe }}" --out smoke-out/installed --label "installed app"
+
+      - name: Update test (this version to a newer build)
+        run: node desktop/scripts/update-test.mjs --out update-test-out
+
+      - name: Upload logs and test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-logs
+          path: |
+            *.log
+            desktop/dist/latest.yml
+            smoke-out/**/smoke-result.json
+            smoke-out/**/*.png
+            smoke-out/**/main.log
+            update-test-out/summary.json
+            update-test-out/*.yml
+            update-test-out/main.log
+            update-test-out/*/update-*.json
+          if-no-files-found: ignore

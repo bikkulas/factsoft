@@ -1,9 +1,9 @@
 {
   "name": "foundry",
   "productName": "Foundry",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
-  "description": "Foundry \u2014 a software factory: work orders in, verified and reviewed commits out.",
+  "description": "Foundry — a software factory: work orders in, verified and reviewed commits out.",
   "author": "Foundry",
   "type": "module",
   "main": "build/main.mjs",
@@ -19,6 +19,7 @@
   "devDependencies": {
     "electron": "45.7.0",
     "electron-builder": "26.18.0",
+    "electron-updater": "6.8.11",
     "esbuild": "0.28.2"
   }
 }

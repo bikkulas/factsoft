@@ -25,8 +25,21 @@ extraResources:
 
 # The app is not code-signed (there is no certificate): Windows shows its
 # "unknown publisher" warning on first run. Nothing here pretends otherwise.
+# For the same reason app-update.yml gets no publisherName, so the updater does
+# not look for a signer (see README, Updates).
 forceCodeSigning: false
-publish: null
+
+# Where the installed app looks for updates (electron-updater, see src/updates.ts):
+# the public GitHub Releases of the repository, no token. electron-builder does
+# not publish anything itself (the workflow runs it with --publish never); this
+# makes the build write app-update.yml into the app, and latest.yml plus
+# Foundry-Setup-<version>.exe.blockmap next to the installer, which
+# .github/workflows/release.yml attaches to the release.
+publish:
+  provider: github
+  owner: bikkulas
+  repo: factsoft
+  releaseType: release
 electronLanguages: [en-US]
 
 win:

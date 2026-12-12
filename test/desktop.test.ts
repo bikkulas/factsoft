@@ -18,6 +18,10 @@ import {
   saveWindowState, withRecent, withTrusted, withoutRecent,
 } from '../desktop/src/state.ts';
 import {
+  CHECK_INTERVAL_MS, DEFAULT_UPDATE_SETTINGS, FIRST_CHECK_DELAY_MS, UPDATE_FEED, describeUpdateError, feedOverride,
+  loadUpdateSettings, saveUpdateSettings,
+} from '../desktop/src/update-policy.ts';
+import {
   IpcArgumentError, externalLinkArg, isWebLink, navigationAllowed, noArgs, openOptionsArg, repoPathArg, sameFileUrl,
 } from '../desktop/src/validate.ts';
 import { cleanup, isolatedGitEnv, tmpRoot } from './helpers.ts';
@@ -116,6 +120,52 @@ test('recent factories: newest first, one entry per path, capped, damaged file i
   } finally {
     cleanup(root);
   }
+});
+
+test('updates: preferences default to automatic downloads, no pre-releases, no downgrades; damaged files fall back', () => {
+  const root = tmpRoot('foundry-desktop-');
+  try {
+    const file = join(root, 'update-settings.json');
+    assert.deepEqual(loadUpdateSettings(file), { autoDownload: true, allowPrerelease: false, allowDowngrade: false });
+    assert.deepEqual(DEFAULT_UPDATE_SETTINGS, loadUpdateSettings(file));
+    saveUpdateSettings(file, { ...DEFAULT_UPDATE_SETTINGS, autoDownload: false });
+    assert.deepEqual(loadUpdateSettings(file), { autoDownload: false, allowPrerelease: false, allowDowngrade: false });
+    writeFileSync(file, '{"autoDownload": "no", "allowPrerelease": 1, "allowDowngrade": true}');
+    assert.deepEqual(loadUpdateSettings(file), { autoDownload: true, allowPrerelease: false, allowDowngrade: true });
+    for (const bad of ['', 'nonsense', '[]', 'null']) {
+      writeFileSync(file, bad);
+      assert.deepEqual(loadUpdateSettings(file), DEFAULT_UPDATE_SETTINGS, `for ${JSON.stringify(bad)}`);
+    }
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('updates: GitHub releases, checked 10 s after launch and every 6 h; the test feed needs the self-test and loopback', () => {
+  assert.deepEqual(UPDATE_FEED, { provider: 'github', owner: 'bikkulas', repo: 'factsoft', releaseType: 'release' });
+  assert.equal(FIRST_CHECK_DELAY_MS, 10_000);
+  assert.equal(CHECK_INTERVAL_MS, 6 * 3600_000);
+  assert.equal(feedOverride({ FOUNDRY_SMOKE: '1', FOUNDRY_UPDATE_FEED: 'http://127.0.0.1:4100/feed' }), 'http://127.0.0.1:4100/feed/');
+  assert.equal(feedOverride({ FOUNDRY_SMOKE: '1', FOUNDRY_UPDATE_FEED: 'http://127.0.0.1:4100/' }), 'http://127.0.0.1:4100/');
+  assert.equal(feedOverride({ FOUNDRY_SMOKE: '1', FOUNDRY_UPDATE_FEED: 'http://[::1]:4100/' }), 'http://[::1]:4100/');
+  // Without the self-test the variable is ignored: it must not redirect a user's app.
+  assert.equal(feedOverride({ FOUNDRY_UPDATE_FEED: 'http://127.0.0.1:4100/' }), null);
+  assert.equal(feedOverride({ FOUNDRY_SMOKE: '0', FOUNDRY_UPDATE_FEED: 'http://127.0.0.1:4100/' }), null);
+  for (const bad of ['https://example.com/', 'http://example.com/', 'http://10.0.0.1/', 'file:///C:/feed/', 'http://u:p@127.0.0.1/', 'nonsense', '']) {
+    assert.equal(feedOverride({ FOUNDRY_SMOKE: '1', FOUNDRY_UPDATE_FEED: bad }), null, `accepted ${bad}`);
+  }
+  assert.equal(feedOverride({ FOUNDRY_SMOKE: '1' }), null);
+});
+
+test('updates: errors in plain words', () => {
+  const github404 = new Error('HttpError: 404 Not Found\n"method: GET url: https://github.com/bikkulas/factsoft/releases.atom\n\nPlease double check that your authentication token is correct.');
+  assert.match(describeUpdateError(github404), /could be found on GitHub.*Releases page/s);
+  assert.doesNotMatch(describeUpdateError(github404), /token/);
+  assert.match(describeUpdateError(new Error('net::ERR_INTERNET_DISCONNECTED')), /could not reach GitHub/);
+  assert.match(describeUpdateError(new Error('getaddrinfo ENOTFOUND github.com')), /could not reach GitHub/);
+  assert.match(describeUpdateError(new Error('sha512 checksum mismatch, expected abc, got def')), /did not match its published checksum/);
+  assert.match(describeUpdateError(new Error('HttpError: 403 Forbidden rate limit exceeded')), /too many requests/);
+  assert.equal(describeUpdateError('something odd\nstack'), 'Foundry could not check for updates: something odd.');
 });
 
 test('window state: restored when it is still on a screen, otherwise only the size', () => {

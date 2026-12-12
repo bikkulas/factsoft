@@ -85,9 +85,45 @@ only its own window: every API request needs a secret that is generated for
 each launch and handed to the window as a cookie, so other programs and other
 users logged on to the same computer get `401`. The notes in [Windows](#windows) about `cmd.exe`
 gate commands and how `claude` is found apply too. The app keeps its own
-settings (recent factories, the factories you chose to trust, window position, a log file `main.log`) in
+settings (recent factories, the factories you chose to trust, window position, update preferences, a log file `main.log`) in
 `%APPDATA%\Foundry`; a factory's data stays in its repository's `.foundry`
 folder.
+
+## Updates
+
+From version 0.1.2 on, the Windows app keeps itself up to date.
+
+- **When it looks.** 10 seconds after it starts and then every 6 hours, it
+  asks the repository's GitHub Releases page
+  (<https://github.com/bikkulas/factsoft/releases>) whether there is a newer
+  release (pre-releases and older versions are never offered). **Help >
+  Check for Updates…** asks right away and says what it found: "You're up to
+  date", the new version, or in plain words what went wrong.
+- **What happens.** A new version is downloaded in the background. Then a
+  small notice appears in the corner of the window, on the start screen and
+  on the dashboard: "Foundry X.Y.Z is ready", with **Restart to update** and
+  **Later**. Restart stops the open factory (if work orders are running, the
+  notice says so and Foundry asks first; they continue from the same station
+  when you open the factory again), installs the new version without any
+  installer window and starts it. **Later** hides the notice; the update is
+  then installed when you quit Foundry.
+- **Preferences.** **Help > Download Updates Automatically** (on by default)
+  can be turned off; the notice then offers **Download** instead. The
+  preferences live in `%APPDATA%\Foundry\update-settings.json`
+  (`autoDownload`, and `allowPrerelease` / `allowDowngrade`, both off).
+- **Quiet when it cannot check.** The automatic checks never show a dialog:
+  no internet, or nothing published, is written to `main.log` and Foundry
+  carries on. A development build (`npm start`) never checks.
+- **The repository has to be public.** The app carries no GitHub token: it
+  reads the releases anonymously. While the repository is private, GitHub
+  answers "not found" and every copy of Foundry simply stays on its version.
+- **By hand, always.** Download the newest `Foundry-Setup-<version>.exe` from
+  the Releases page and run it: it installs over the old version and keeps
+  your settings. Versions 0.1.0 and 0.1.1 have no updater, so install 0.1.2
+  (or later) that way once.
+
+An update replaces the app only: `%APPDATA%\Foundry` (recent factories,
+trusted factories, preferences) and your repositories are not touched.
 
 ## Quick start
 
@@ -253,6 +289,21 @@ JSON; errors are `{ "error": "..." }`.
   secret, `foundry serve` does not.
 - Order text and agent output are untrusted; the dashboard inserts them as
   text only and makes no external requests.
+- **Updates are checked by checksum, not by signature.** The installer is not
+  code-signed, so the updater is not told to expect a signer (the build
+  writes no `publisherName`, and electron-updater then skips its Authenticode
+  check; requiring one would make every update fail). What it does check: it
+  fetches `latest.yml` and the installer over HTTPS from github.com (with
+  certificate verification), and runs the downloaded installer only if its
+  SHA-512 equals the one `latest.yml` lists. That catches a corrupted or
+  altered download, but not a bad release: whoever can publish releases on
+  the repository can publish a matching `latest.yml`, so the repository's
+  write access and its release workflow are what an update ultimately
+  trusts. The app holds no token. `FOUNDRY_UPDATE_FEED` (a local feed for the
+  automated update test) is honoured only together with `FOUNDRY_SMOKE=1`
+  and only for an `http://127.0.0.1` URL: otherwise anyone who can set an
+  environment variable for your user could point the updater at a server of
+  their own, whose `latest.yml` would vouch for its own installer.
 
 ## Limitations
 
@@ -353,7 +404,8 @@ The suite runs unchanged on Linux, macOS and Windows; its fixtures are Node
 scripts, not shell scripts. CI (`.github/workflows/ci.yml`) runs typecheck and
 tests on `ubuntu-latest` and `windows-latest` with Node 22, and on Windows also with Node 24 (the Node inside the desktop app); on Windows, Git
 Bash's Unix tools are taken off PATH first so the run proves they are not
-needed. When a run fails, each failing test (name, file, first lines of the
+needed. A further `windows-latest` job builds the desktop installer, installs
+it, runs the installed app's self-test and the update test described below. When a run fails, each failing test (name, file, first lines of the
 error) is published as a GitHub error annotation.
 
 `DESIGN.md` is the contract between the modules in `src/`.
@@ -372,7 +424,7 @@ npm install                    # electron, electron-builder, esbuild
 npm start                      # build and run the app
 npm run typecheck
 npm run smoke                  # the app tests itself: runs the demo to three shipped orders, then exits
-npm run dist                   # Foundry-Setup-<version>.exe in desktop/dist (on Windows)
+npm run dist                   # Foundry-Setup-<version>.exe, its .blockmap and latest.yml in desktop/dist (on Windows)
 npm run icon                   # regenerate assets/icon.png and icon.ico
 ```
 
@@ -386,7 +438,24 @@ core, builds the installer, runs the smoke test against the packaged app,
 installs the installer silently and runs the smoke test again against the
 installed app (the smoke test runs the demo, checks that the API refuses a
 request without the launch secret, and opens a repository with foreign
-factory settings through the confirmation dialog), and only then attaches `Foundry-Setup-1.2.3.exe` to the GitHub
-Release of the tag. A manual run without a tag builds and tests only; the
-installer is a workflow artifact either way. Failures are published as
+factory settings through the confirmation dialog, and shows the update
+notice), then runs the update test, and only then attaches
+`Foundry-Setup-1.2.3.exe`, `Foundry-Setup-1.2.3.exe.blockmap` and
+`latest.yml` to the GitHub Release of the tag. `latest.yml` is what installed
+apps read; it names the installer by exactly that file name and carries its
+SHA-512. A manual run without a tag builds and tests only; the installer
+files are a workflow artifact either way. Failures are published as
 `::error::` annotations with the reason.
+
+The update test (`desktop/scripts/update-test.mjs`, Windows only) builds a
+second installer one patch version higher (inside the CI workspace only,
+`-c.extraMetadata.version`), checks both `latest.yml` files against their
+installers, serves the newer one from a small HTTP server on `127.0.0.1`,
+installs the current version silently and adds a recent factory to the real
+profile. It then starts the installed app in its update self-test
+(`FOUNDRY_SMOKE=1 FOUNDRY_SMOKE_MODE=update`): against a feed that answers
+404 and against GitHub it must stay quiet (no dialog) and usable; against the
+local feed (`FOUNDRY_UPDATE_FEED`) it must find, download and verify the new
+version, show the notice and restart into the installer. The test passes when
+the installed `Foundry.exe` reports the new version, the new version runs,
+finds nothing newer, and still lists the recent factory.

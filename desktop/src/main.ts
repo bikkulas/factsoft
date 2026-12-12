@@ -12,18 +12,23 @@ import { TOKEN_COOKIE } from '../../src/server.ts';
 import { configHash, initRepo, inspectRepo as inspectFolder, openFactory, startDemo } from './factories.ts';
 import type { Inspection, RunningFactory } from './factories.ts';
 import { checkPrereqs } from './prereqs.ts';
-import { runSmoke } from './smoke.ts';
+import { runSmoke, runUpdateSmoke } from './smoke.ts';
 import {
   isTrusted, loadRecents, loadTrusted, loadWindowState, saveRecents, saveTrusted, saveWindowState, withRecent,
   withTrusted, withoutRecent,
 } from './state.ts';
 import type { WindowState } from './state.ts';
+import { feedOverride } from './update-policy.ts';
+import { createUpdates } from './updates.ts';
+import type { Updates } from './updates.ts';
 import {
   EXTERNAL_LINKS, IpcArgumentError, externalLinkArg, isWebLink, navigationAllowed, noArgs, openOptionsArg,
   repoPathArg, sameFileUrl,
 } from './validate.ts';
 
 const SMOKE = process.env.FOUNDRY_SMOKE === '1';
+/** The update self-test (scripts/update-test.mjs): check a feed, download, install, report. */
+const UPDATE_SMOKE = SMOKE && process.env.FOUNDRY_SMOKE_MODE === 'update';
 const STOP_TIMEOUT_MS = 15_000;
 
 // Tests and the smoke run keep their state out of the real profile.
@@ -48,12 +53,14 @@ const recentsFile = join(userData, 'recent-factories.json');
 const windowFile = join(userData, 'window-state.json');
 const trustedFile = join(userData, 'trusted-factories.json');
 const logFile = join(userData, 'main.log');
+const updateSettingsFile = join(userData, 'update-settings.json');
 
 let win: BrowserWindow | null = null;
 let current: RunningFactory | null = null;
 let pendingInspection: Inspection | null = null;   // a folder chosen from the menu, waiting for the launcher
 let transition = false;                             // a factory is being opened or closed
 let closeAllowed = false;                           // the window may close without further questions
+let updates: Updates | null = null;
 
 function log(message: string): void {
   const line = `${new Date().toISOString()} ${message}\n`;
@@ -178,7 +185,15 @@ async function showFactory(factory: RunningFactory): Promise<void> {
   buildMenu();
   log(`factory open: ${factory.kind} "${factory.name}" at ${factory.url} (${factory.repo})`);
   // What went wrong in a factory is worth having in the log file, not only in its database.
+  let noticeTimer: NodeJS.Timeout | null = null;
   factory.onEvent((ev) => {
+    // The update notice says whether a restart would stop running orders: keep it current.
+    if (!noticeTimer && updates?.notice()) {
+      noticeTimer = setTimeout(() => {
+        noticeTimer = null;
+        if (win && !win.isDestroyed()) win.webContents.send('update:changed');
+      }, 500);
+    }
     const d = ev.data;
     const text = (key: string): string => (typeof d[key] === 'string' ? (d[key] as string).split('\n')[0].slice(0, 300) : '');
     if (ev.type === 'station.finished' && d.outcome !== 'pass') {
@@ -224,7 +239,7 @@ async function stopCurrent(): Promise<void> {
 }
 
 /** Asks before stopping a factory that has work in progress. True when it may be stopped. */
-function confirmStop(action: 'close' | 'quit'): boolean {
+function confirmStop(action: 'close' | 'quit' | 'update'): boolean {
   if (!current || SMOKE) return true;
   let count: number;
   try {
@@ -236,13 +251,16 @@ function confirmStop(action: 'close' | 'quit'): boolean {
   const orders = count === 1 ? '1 work order is' : `${count} work orders are`;
   const detail = current.kind === 'demo'
     ? 'The demo will be stopped and its sample repository deleted.'
-    : 'Work in progress is stopped now. The orders stay in the factory and continue from the same station the next time you open it.';
+    : action === 'update'
+      ? 'Restarting stops the work in progress now. The orders stay in the factory and continue from the same station when you open it again after the update.'
+      : 'Work in progress is stopped now. The orders stay in the factory and continue from the same station the next time you open it.';
+  const buttons = { close: 'Stop and close', quit: 'Stop and quit', update: 'Restart and update' };
   const options = {
     type: 'question' as const,
     title: 'Foundry',
     message: `${orders} still in progress in "${current.name}".`,
     detail,
-    buttons: [action === 'quit' ? 'Stop and quit' : 'Stop and close', 'Keep running'],
+    buttons: [buttons[action], action === 'update' ? 'Later' : 'Keep running'],
     defaultId: 1,
     cancelId: 1,
     noLink: true,
@@ -277,6 +295,64 @@ async function quitApp(): Promise<void> {
   }
   closeAllowed = true;
   app.quit();
+}
+
+/** Before the update installer runs: ask about running orders, stop the factory, let the window close. */
+async function prepareToQuitForUpdate(): Promise<boolean> {
+  if (transition) return false;
+  if (!confirmStop('update')) return false;
+  transition = true;
+  try {
+    if (current) {
+      await stopCurrent();
+      await showLauncher();
+    }
+  } finally {
+    transition = false;
+  }
+  closeAllowed = true;
+  return true;
+}
+
+function updateInstallFailed(): void {
+  closeAllowed = false;
+  if (SMOKE) return;
+  const options = {
+    type: 'warning' as const, title: 'Foundry', message: 'The update could not be installed.',
+    detail: `Foundry keeps running. Details are in ${logFile}. You can download the new version from the Releases page.`,
+    buttons: ['OK'], noLink: true,
+  };
+  void (win ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options));
+}
+
+function setupUpdates(): Updates {
+  const feedUrl = feedOverride(process.env);
+  if (process.env.FOUNDRY_UPDATE_FEED && !feedUrl) {
+    log('FOUNDRY_UPDATE_FEED ignored: it is honoured only for the self-test (FOUNDRY_SMOKE=1) and a loopback http URL');
+  }
+  return createUpdates({
+    log,
+    currentVersion: app.getVersion(),
+    settingsFile: updateSettingsFile,
+    window: () => win,
+    // Only the installed app updates itself: never a development run, never the ordinary self-test.
+    enabled: app.isPackaged && (UPDATE_SMOKE || (!SMOKE && process.platform === 'win32')),
+    feedUrl,
+    workInProgress: () => {
+      if (!current) return null;
+      let count = 0;
+      try {
+        count = current.inProgress();
+      } catch { /* closing */ }
+      return { count, name: current.name, demo: current.kind === 'demo' };
+    },
+    prepareToQuit: prepareToQuitForUpdate,
+    installFailed: updateInstallFailed,
+    changed: () => {
+      buildMenu();
+      if (win && !win.isDestroyed()) win.webContents.send('update:changed');
+    },
+  });
 }
 
 function rememberFactory(factory: RunningFactory): void {
@@ -332,6 +408,24 @@ async function openRepositoryFromMenu(): Promise<void> {
 
 // -------------------------------------------------------------------- menu
 
+function updateMenu(): MenuItemConstructorOptions[] {
+  const u = updates;
+  if (!u) return [];
+  const status = u.status();
+  const items: MenuItemConstructorOptions[] = [];
+  if (status.phase === 'ready' && status.version) {
+    items.push({ label: `&Restart to Update to ${status.version}…`, click: () => { void u.restart(); } });
+  }
+  items.push({ label: 'Check for &Updates…', click: () => { void u.checkManually(); } });
+  if (u.enabled) {
+    items.push({
+      label: 'Download Updates &Automatically', type: 'checkbox', checked: u.settings().autoDownload,
+      click: (item) => { u.setAutoDownload(item.checked); },
+    });
+  }
+  return items;
+}
+
 function buildMenu(): void {
   const template: MenuItemConstructorOptions[] = [
     {
@@ -353,6 +447,8 @@ function buildMenu(): void {
     {
       label: '&Help',
       submenu: [
+        ...updateMenu(),
+        { type: 'separator' },
         { label: 'Foundry on &GitHub', click: () => { void shell.openExternal(EXTERNAL_LINKS.repo); } },
       ],
     },
@@ -469,6 +565,28 @@ function registerIpc(): void {
     return true;
   });
 
+  // The update notice, shown on the launcher and on a factory's dashboard.
+  const fromWindow = (event: IpcMainInvokeEvent): boolean => fromLauncher(event) || fromFactory(event);
+  handle('update:state', fromWindow, (...args) => {
+    noArgs(args);
+    return updates?.notice() ?? null;
+  });
+  handle('update:restart', fromWindow, async (...args) => {
+    noArgs(args);
+    await updates?.restart();
+    return true;
+  });
+  handle('update:download', fromWindow, async (...args) => {
+    noArgs(args);
+    await updates?.download();
+    return true;
+  });
+  handle('update:later', fromWindow, (...args) => {
+    noArgs(args);
+    updates?.later();
+    return true;
+  });
+
   handle('factory:close', fromFactory, (...args) => {
     noArgs(args);
     return closeFactory();
@@ -523,21 +641,33 @@ if (!app.requestSingleInstanceLock()) {
     // Chromium would otherwise download spelling dictionaries from a Google server.
     session.defaultSession.setSpellCheckerEnabled(false);
     session.defaultSession.setSpellCheckerLanguages([]);
+    updates = setupUpdates();
     registerIpc();
     buildMenu();
     win = createWindow();
     await showLauncher();
-    if (SMOKE) {
+    const resultFile = process.env.FOUNDRY_SMOKE_RESULT || join(userData, 'smoke-result.json');
+    if (UPDATE_SMOKE) {
+      // Exits by itself, or quits into the installer of the new version.
+      const code = await runUpdateSmoke({ window: win, log, resultFile, recentsFile, userData, updates });
+      if (code !== null) {
+        closeAllowed = true;
+        app.exit(code);
+      }
+    } else if (SMOKE) {
       const code = await runSmoke({
         window: win,
         log,
-        resultFile: process.env.FOUNDRY_SMOKE_RESULT || join(userData, 'smoke-result.json'),
+        resultFile,
         recentsFile,
         currentFactory: () => current,
+        updates,
       });
       await stopCurrent();
       closeAllowed = true;
       app.exit(code);
+    } else {
+      updates.start();
     }
   });
 }

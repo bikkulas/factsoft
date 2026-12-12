@@ -46,9 +46,9 @@ platform-specific is decided in `src/platform.ts`; other modules call it
 | `bin/foundry.mjs` | shim: spawns `node --no-warnings src/cli.ts` |
 | `web/index.html`, `web/app.js`, `web/style.css` | dashboard |
 | `test/*.test.ts` | node:test suites; `test/helpers.ts` holds the cross-platform fixtures |
-| `scripts/ci-*.mjs`, `.github/workflows/ci.yml` | CI on ubuntu-latest + windows-latest; failing tests become `::error::` annotations |
+| `scripts/ci-*.mjs`, `.github/workflows/ci.yml` | CI on ubuntu-latest + windows-latest (plus the Windows installer and update test); failing tests become `::error::` annotations |
 | `desktop/` | The Windows desktop app: an Electron shell around the same core and dashboard (see Desktop app) |
-| `scripts/release-version.mjs`, `.github/workflows/release.yml` | Builds, smoke-tests and publishes the Windows installer |
+| `scripts/release-version.mjs`, `.github/workflows/release.yml` | Builds, smoke- and update-tests and publishes the Windows installer and its update feed files |
 
 ## Store API (`src/store.ts`)
 
@@ -399,13 +399,16 @@ with the browser mode and is not changed for the app.
 | `src/prereqs.ts` | Looks for git and claude; on Windows also in their installers' directories |
 | `src/state.ts` | Recent factories, trusted factories and window bounds as JSON files in `userData` |
 | `src/validate.ts` | Checks for every IPC argument and for navigation targets (pure) |
-| `src/preload.ts` | The bridge: launcher API, or the dashboard's "All factories" button |
-| `src/smoke.ts` | `FOUNDRY_SMOKE=1` self-test |
+| `src/preload.ts` | The bridge: launcher API, or the dashboard's "All factories" button; the update notice on both |
+| `src/updates.ts` | Automatic updates (electron-updater): checks, background download, notice, restart, Help menu |
+| `src/update-policy.ts` | Update schedule, feed, preferences file, test-feed override, error wording (pure) |
+| `src/smoke.ts` | `FOUNDRY_SMOKE=1` self-test, and its update mode (`FOUNDRY_SMOKE_MODE=update`) |
 | `launcher/` | The first screen (static HTML/CSS/JS, same look as the dashboard) |
-| `scripts/build.mjs` | esbuild: `build/main.mjs` (ESM, core bundled in) and `build/preload.cjs` |
+| `scripts/build.mjs` | esbuild: `build/main.mjs` (ESM, core and electron-updater bundled in) and `build/preload.cjs` |
 | `scripts/make-icon.mjs`, `assets/` | The icon, drawn and encoded (PNG, ICO) by the script itself |
 | `scripts/smoke.mjs`, `scripts/install-check.mjs` | Run the self-test / the installer and report failures as annotations |
-| `electron-builder.yml` | NSIS installer, x64, per user, unsigned |
+| `scripts/update-test.mjs` | End-to-end update test on Windows: second build, local feed, install, update, checks |
+| `electron-builder.yml` | NSIS installer, x64, per user, unsigned; `publish` = GitHub Releases (feed only) |
 
 - **Process model.** The engine and the HTTP server run in the main process:
   `createServer(engine, {host: '127.0.0.1', port: 0, webDir, token})`, and the window
@@ -427,6 +430,9 @@ with the browser mode and is not changed for the app.
   `web/` is shipped next to the app archive (`resources/web`) and served from
   disk. The demo's verify gate runs `"<Foundry.exe>" --test` with
   `ELECTRON_RUN_AS_NODE=1` (see Demo), so the app needs no Node installation.
+  electron-updater is CommonJS and bundled too (a `devDependency`; the
+  bundle gets a `require` from `createRequire`), so the app still ships no
+  `node_modules`.
 - **Window security.** `contextIsolation`, `sandbox`, no `nodeIntegration`,
   no webview. The window may only show the launcher file or the open
   factory's origin (`navigationAllowed`); other web links open in the default
@@ -434,13 +440,17 @@ with the browser mode and is not changed for the app.
   refused. The launcher has a CSP of its own (`default-src 'none'`).
 - **IPC.** `ipcMain.handle` channels `launcher:state`, `launcher:start-demo`,
   `launcher:choose-repo`, `launcher:inspect`, `launcher:open`,
-  `launcher:remove-recent`, `launcher:open-link`, and `factory:close`. Each
+  `launcher:remove-recent`, `launcher:open-link`, and `factory:close`, plus
+  `update:state`, `update:restart`, `update:download` and `update:later`
+  (no arguments) from either page. Each
   checks the sender (top frame of the window, on the launcher URL or on the
   open factory's origin respectively) and validates its arguments
   (`validate.ts`); `launcher:open` re-inspects the folder instead of trusting
   what the page was shown, and `launcher:open-link` takes a name from a fixed
   table, never a URL. The dashboard page gets no API: the preload script only
-  adds the "All factories" button to its header.
+  adds the "All factories" button to its header, and on both pages draws the
+  update notice (DOM styles, so neither page's CSP or `web/` changes) from
+  `update:state`, redrawn on the main process's `update:changed`.
 - **Trust.** A factory's settings are commands that run as the user, and a
   cloned or copied repository can bring its own. `inspectRepo` therefore
   (1) refuses a repository in which git tracks anything under `.foundry/`
@@ -466,11 +476,32 @@ with the browser mode and is not changed for the app.
   directory, which is then appended to the process PATH.
 - **State.** `userData` (`%APPDATA%\Foundry`): `recent-factories.json`,
   `trusted-factories.json`, `window-state.json` (a saved position is used only while it is on a
-  connected display), `main.log`. `FOUNDRY_DESKTOP_USER_DATA` moves it (tests).
+  connected display), `update-settings.json`, `main.log`. `FOUNDRY_DESKTOP_USER_DATA` moves it (tests).
   Single instance: a second start focuses the running window.
 - **Menu.** File: Open Repository…, Close Factory, Quit. View: Reload, Toggle
-  Developer Tools. Help: Foundry on GitHub. The window title is
-  `<factory name> — Foundry`.
+  Developer Tools. Help: Restart to Update to X… (once downloaded), Check for
+  Updates…, Download Updates Automatically (checkbox), Foundry on GitHub. The
+  window title is `<factory name> — Foundry`.
+- **Updates.** electron-updater's NSIS updater, feed set in code
+  (`update-policy.ts`: GitHub provider, `bikkulas/factsoft`, `releaseType:
+  release`, no token); `electron-builder.yml` has the same `publish` block so
+  the build writes `app-update.yml` (cache directory) and `latest.yml` +
+  `.blockmap` next to the installer. Enabled only when `app.isPackaged` on
+  Windows and not in the ordinary self-test. `autoDownload` is off in the
+  updater and done by `updates.ts` itself when the preference
+  (`update-settings.json`, default on) says so, so a failed download never
+  becomes an unhandled rejection; `allowPrerelease`/`allowDowngrade` off,
+  `autoInstallOnAppQuit` on ("Later"). Checks: 10 s after launch, every 6 h,
+  and Help > Check for Updates…. Automatic checks only log (`main.log`, first
+  lines of an error) and change the status; dialogs belong to the manual
+  check (up to date / found / error in words from `describeUpdateError`,
+  with a button to the Releases page). "Restart to update" (notice or menu):
+  `confirmStop('update')` if orders are in progress, the normal factory stop,
+  then `quitAndInstall(isSilent, isForceRunAfter)`; if the installer cannot
+  be started the app stays open and says so. No `publisherName` (unsigned):
+  integrity rests on the sha512 in `latest.yml` over HTTPS. The feed
+  override `FOUNDRY_UPDATE_FEED` (generic provider) needs `FOUNDRY_SMOKE=1`
+  and a loopback `http:` URL.
 - **Self-test.** With `FOUNDRY_SMOKE=1` the app clicks its own "Try the demo"
   button, waits for the three demo orders to ship (two of them after rework),
   checks what the dashboard shows and that a request without the launch
@@ -482,16 +513,38 @@ with the browser mode and is not changed for the app.
   `FOUNDRY_SMOKE_RESULT` (JSON: `ok`, `error`, steps, orders, versions) and
   screenshots, and exits 0 or 1. A packaged Windows app has no console, hence
   the file. `scripts/smoke.mjs` runs it against the development build or any
-  `Foundry.exe`.
+  `Foundry.exe`. On the way it shows a simulated "ready" update (nothing is
+  fetched) and checks the notice on the launcher and the dashboard, that it
+  stops warning about running orders once none run, and that "Later" hides it.
+  With `FOUNDRY_SMOKE_MODE=update` the app instead runs the automatic check
+  against the feed, waits until it settles and writes
+  `update-<version>.json` next to `FOUNDRY_SMOKE_RESULT` (outcome, new
+  version, dialogs shown, whether the launcher still answers, the recent
+  factories, whether it was started with the installer's `--updated`); with
+  `FOUNDRY_SMOKE_UPDATE_INSTALL=1` and a downloaded update it then takes the
+  "Restart to update" path. `scripts/update-test.mjs` drives it (see
+  Packaging).
 - **Packaging and release.** electron-builder, NSIS one-click installer for
   x64, per user (no elevation), Start-menu and desktop shortcuts, uninstaller,
   `Foundry-Setup-<version>.exe`, appId `com.foundry.app`. Not code-signed.
   `.github/workflows/release.yml` (tag `v*` or manual, `windows-latest`):
   core typecheck and tests, desktop typecheck, build, smoke test of
   `win-unpacked`, silent install with a check of what it created, smoke test
-  of the installed app, then `gh release create/upload` with the built-in
-  token; installer, logs, smoke results and screenshots are also uploaded as
-  workflow artifacts.
+  of the installed app, the update test, then `gh release create/upload` of
+  the installer, its `.blockmap` and `latest.yml` with the built-in token;
+  these, logs, smoke results and screenshots are also uploaded as workflow
+  artifacts. `latest.yml`'s `path`/`url` must equal the uploaded file name
+  (`nsis.artifactName`, `Foundry-Setup-${version}.${ext}`, no spaces), which
+  the workflow and the update test check. The update test (also a job of
+  `ci.yml`): builds V+1 with `-c.extraMetadata.version` into
+  `dist-update-test`, compares both `latest.yml` with their files (name,
+  size, sha512), serves V+1 on `127.0.0.1`, installs V silently, writes a
+  recent factory into `%APPDATA%\Foundry`, then runs the installed app's
+  update mode against a 404 feed and against GitHub (quiet, usable),
+  against the local feed with install (downloads, restarts into the
+  installer), waits for `Foundry.exe`'s ProductVersion to become V+1 and the
+  installer to start it, and runs it once more: version V+1, nothing newer,
+  the recent factory still there.
 
 ## Tests (`test/`)
 
@@ -512,8 +565,10 @@ on).
 argument and navigation checks, remembered state, the Windows install
 directory lookup, `inspectRepo` / `initRepo`, `openFactory` (serves, wants the
 launch secret, refuses a second engine, stops cleanly), the trust rules against
-a clone that brings its own settings and database, and `startDemo` (three orders ship, the sample
-repository is removed). The Electron parts are covered by the app's self-test.
+a clone that brings its own settings and database, `startDemo` (three orders ship, the sample
+repository is removed), and the update policy (preference defaults and damaged files, the
+schedule and feed, the test-feed override refused without `FOUNDRY_SMOKE=1` or off loopback,
+error wording). The Electron parts are covered by the app's self-test and the update test.
 
 The suite is platform-neutral: commands are built from `process.execPath`
 (`test/helpers.ts`: `nodeCmd`, `fileExistsCmd`, `sleepCmd`), stand-in
@@ -535,4 +590,6 @@ the desktop app's Electron bundles), `npm ci`, typecheck, tests via
 `scripts/ci-run.mjs` (tees a log; on Windows removes Git Bash's Unix tools
 from PATH). On failure `scripts/ci-annotate.mjs` emits one short `::error::`
 annotation per failing test (recorded by the `scripts/ci-reporter.mjs` test
-reporter; capped) plus the error lines of the typecheck/test logs.
+reporter; capped) plus the error lines of the typecheck/test logs. A third
+job, `desktop-windows`, builds the installer, installs it, runs the
+installed app's self-test and the update test (see Desktop app, Packaging).
