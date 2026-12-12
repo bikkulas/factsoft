@@ -370,9 +370,9 @@ export async function runUpdateSmoke(ctx: UpdateSmokeContext): Promise<number | 
     result.newVersion = settled.version;
     result.error = settled.error;
     result.dialogs = settled.dialogs;
-    // Whatever the feed said, the window is still there and answers.
-    result.windowUsable = await ctx.window.webContents.executeJavaScript(
-      `location.protocol === 'file:' && document.body.dataset.ready === 'true'`, true).catch(() => false) as boolean;
+    // Whatever the feed said, the window is still there and the launcher loads and answers.
+    result.windowUsable = await until('the launcher page', PAGE_TIMEOUT_MS, () => ctx.window.webContents.executeJavaScript(
+      `location.protocol === 'file:' && document.body.dataset.ready === 'true'`, true) as Promise<boolean>).catch(() => false);
     if (settled.phase === 'ready') {
       result.notice = await ctx.window.webContents.executeJavaScript(NOTICE_TEXT, true).catch(() => null) as unknown;
     }
