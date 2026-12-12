@@ -1,14 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { git, gitSync } from '../src/git.ts';
 import {
-  commandSpawn, envGet, gitPlatformEnv, isWindows, killProcessTree, pidAlive, removePath, resolveCommand, samePath,
-  shellQuote, shellSpawn, spawnDetached,
+  NO_CWD_SEARCH, childEnv, commandSpawn, envGet, gitPlatformEnv, gitProgram, isUncPath, isWindows, killProcessTree,
+  pidAlive, removePath, resolveCommand, samePath, shellCwdProblem, shellQuote, shellSpawn, spawnDetached,
 } from '../src/platform.ts';
-import { runProcess, runShell } from '../src/runners.ts';
-import { cleanup, installProgram, tmpRoot } from './helpers.ts';
+import { createRunner, runProcess, runShell } from '../src/runners.ts';
+import { cleanup, installProgram, isolatedGitEnv, tmpRoot } from './helpers.ts';
 
 // The Windows decisions are pure functions of (input, platform), so they are
 // checked on every machine; the tests at the end exercise the real platform.
@@ -103,6 +104,63 @@ test('resolveCommand on POSIX: PATH lookup, explicit paths as given', () => {
   assert.equal(resolveCommand('/opt/bin/claude', { platform: 'linux', env: {}, isFile }), '/opt/bin/claude');
   assert.equal(resolveCommand('nope', { platform: 'linux', env, isFile }), null);
   assert.equal(resolveCommand('', { platform: 'linux', env, isFile }), null);
+  // A relative PATH entry would be looked up in whatever directory the child starts in.
+  const anywhere = (): boolean => true;
+  assert.equal(resolveCommand('git', { platform: 'linux', env: { PATH: '.:bin:/usr/bin' }, isFile: anywhere }), '/usr/bin/git');
+});
+
+test('childEnv turns off the current-directory program lookup on Windows, once', () => {
+  const env = { PATH: 'C:\\x' };
+  assert.equal(childEnv(env, 'linux'), env, 'nothing to add elsewhere');
+  assert.deepEqual(childEnv(env, 'win32'), { PATH: 'C:\\x', NoDefaultCurrentDirectoryInExePath: '1' });
+  const set = { nodefaultcurrentdirectoryinexepath: 'yes' };
+  assert.equal(childEnv(set, 'win32'), set, 'already set, under any spelling');
+  assert.equal(NO_CWD_SEARCH, 'NoDefaultCurrentDirectoryInExePath');
+  if (isWindows) assert.notEqual(envGet(process.env, NO_CWD_SEARCH), undefined, 'set for this process too (libuv reads it when spawning)');
+});
+
+test('UNC paths are recognised; cmd.exe cannot run a command there', () => {
+  for (const unc of ['\\\\nas\\projects\\app', '\\\\wsl.localhost\\Ubuntu\\home\\me\\app', '//nas/projects/app', '\\\\?\\UNC\\nas\\projects', '\\\\localhost\\C$\\x']) {
+    assert.equal(isUncPath(unc, 'win32'), true, unc);
+    assert.match(shellCwdProblem(unc, 'win32') ?? '', /network path/, unc);
+  }
+  for (const local of ['C:\\work\\app', 'c:/work/app', '\\\\?\\C:\\work\\app', 'Z:\\', 'relative\\dir', '\\rooted']) {
+    assert.equal(isUncPath(local, 'win32'), false, local);
+    assert.equal(shellCwdProblem(local, 'win32'), null, local);
+  }
+  assert.equal(isUncPath('//nas/projects/app', 'linux'), false, 'only a Windows notion');
+  assert.equal(shellCwdProblem('//nas/projects/app', 'linux'), null);
+});
+
+test('git is started by its absolute path, found on PATH', () => {
+  const file = gitProgram();
+  assert.ok(file !== null && isAbsolute(file), `gitProgram() = ${String(file)}`);
+  assert.match(execFileSync(file, ['--version'], { encoding: 'utf8' }), /^git version/);
+  assert.equal(gitProgram({ PATH: join(tmpRootOnce(), 'nothing-here') }), null, 'not found: no fallback to a bare name');
+  assert.equal(gitProgram(), file, 'looked up again when PATH changes back');
+});
+
+let scratch: string | null = null;
+function tmpRootOnce(): string {
+  scratch ??= tmpRoot('foundry-platform-scratch-');
+  return scratch;
+}
+process.on('exit', () => { if (scratch) { try { removePath(scratch); } catch { /* best effort */ } } });
+
+test('every child process is started through the modules that hide its window and resolve its program', () => {
+  // A console program started without windowsHide from the packaged (GUI) app flashes a console window.
+  const dirs = [join(import.meta.dirname, '..', 'src'), join(import.meta.dirname, '..', 'desktop', 'src')];
+  const allowed = new Set(['git.ts', 'runners.ts', 'platform.ts', 'prereqs.ts']);
+  for (const dir of dirs) {
+    for (const name of readdirSync(dir).filter((f) => f.endsWith('.ts'))) {
+      const text = readFileSync(join(dir, name), 'utf8');
+      if (!/from 'node:child_process'/.test(text)) continue;
+      assert.ok(allowed.has(name), `${name} starts child processes itself`);
+      const starts = text.match(/\b(?:spawn|spawnSync|execFile|execFileSync)\(/g) ?? [];
+      const hidden = text.match(/windowsHide: true/g) ?? [];
+      assert.ok(starts.length > 0 && hidden.length >= starts.length, `${name}: ${starts.length} process starts, ${hidden.length} with windowsHide: true`);
+    }
+  }
 });
 
 test('gitPlatformEnv: core.longpaths for git on Windows, appended to existing GIT_CONFIG_* entries', () => {
@@ -142,6 +200,89 @@ test('the real shell on this platform: found programs run, quoting survives, exi
     assert.equal(direct.code, 0, direct.combined);
     assert.deepEqual(JSON.parse(direct.stdout), ['0', 'x y', 'tail\\']);
   } finally {
+    cleanup(root);
+  }
+});
+
+test('Windows: a git.exe planted in the directory a git command runs in is never started', { skip: !isWindows && 'Windows only: POSIX never looks in the current directory for a program' }, async () => {
+  const root = tmpRoot('foundry-platform-plant-');
+  try {
+    const repo = join(root, 'repo');
+    mkdirSync(repo);
+    execFileSync(gitProgram() as string, ['init', '--quiet', repo], { env: isolatedGitEnv(), windowsHide: true });
+    // The planted "git" is a copy of node.exe: started as git it would print Node's version (or fail on the arguments).
+    copyFileSync(process.execPath, join(repo, 'git.exe'));
+
+    // The hazard is real: a process without the protection, starting a bare "git" in that directory, runs the planted file.
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(env)) if (key.toLowerCase() === NO_CWD_SEARCH.toLowerCase()) delete env[key];
+    const naive = execFileSync(process.execPath, ['-e',
+      "process.stdout.write(require('child_process').execFileSync('git',['--version'],{cwd:process.argv[1],encoding:'utf8'}))", repo],
+    { env, encoding: 'utf8', windowsHide: true });
+    assert.equal(naive.trim(), process.version, 'control: an unprotected spawn of "git" runs the planted git.exe');
+
+    // Foundry's git calls do not.
+    assert.match((await git(repo, ['--version'])).stdout, /^git version/);
+    assert.match(gitSync(repo, ['--version']).stdout, /^git version/);
+    assert.equal((await git(repo, ['rev-parse', '--is-inside-work-tree'])).stdout.trim(), 'true');
+    // Nor does a bare name spawned from this process (libuv's own lookup skips the directory now).
+    assert.match(execFileSync('git', ['--version'], { cwd: repo, encoding: 'utf8', windowsHide: true }), /^git version/);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('Windows: cmd.exe does not run programs planted in the workspace by bare name', { skip: !isWindows && 'Windows only: sh never looks in the current directory for a program' }, async () => {
+  const root = tmpRoot('foundry-platform-plant-');
+  try {
+    const work = join(root, 'workspace');
+    mkdirSync(work);
+    writeFileSync(join(work, 'foundry-planted.cmd'), '@echo PLANTED-RAN\r\n');
+    // What a gate command, the command runner, or a batch shim calling `node` by name would do.
+    const bare = await runShell('foundry-planted', { cwd: work });
+    assert.notEqual(bare.code, 0, bare.combined);
+    assert.doesNotMatch(bare.combined, /PLANTED-RAN/);
+    // Naming the file in the workspace on purpose still works.
+    const explicit = await runShell('.\\foundry-planted', { cwd: work });
+    assert.equal(explicit.code, 0, explicit.combined);
+    assert.match(explicit.stdout, /PLANTED-RAN/);
+
+    // A batch shim on PATH that starts its interpreter by bare name (npm's claude.cmd does that
+    // with node) must get the one on PATH, not a node.cmd an agent left in the workspace.
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'foundry-helper.cmd'), '@echo REAL-HELPER\r\n');
+    const shim = join(bin, 'foundry-shim.cmd');
+    writeFileSync(shim, '@echo off\r\nfoundry-helper %*\r\n');
+    writeFileSync(join(work, 'foundry-helper.cmd'), '@echo PLANTED-RAN\r\n');
+    const spec = commandSpawn(shim, []);
+    const viaShim = await runProcess(spec.file, spec.args, {
+      cwd: work, windowsVerbatimArguments: spec.windowsVerbatimArguments,
+      env: { ...process.env, PATH: `${bin};${process.env.PATH ?? ''}`, Path: `${bin};${process.env.PATH ?? ''}` },
+    });
+    assert.match(viaShim.stdout, /REAL-HELPER/, viaShim.combined);
+    assert.doesNotMatch(viaShim.combined, /PLANTED-RAN/);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('Windows: a command line is refused in a UNC directory instead of running in the Windows directory', { skip: !isWindows && 'Windows only: UNC paths and cmd.exe' }, async () => {
+  const unc = '\\\\localhost\\C$\\Windows\\Temp';
+  await assert.rejects(runShell('cd', { cwd: unc }), /network path/);
+  const root = tmpRoot('foundry-platform-unc-');
+  const saved = process.env.FOUNDRY_CLAUDE_BIN;
+  try {
+    // Claude Code installed with npm is a batch shim: it would start in C:\Windows as well.
+    process.env.FOUNDRY_CLAUDE_BIN = installProgram(root, 'claude', 'process.stdout.write(process.cwd())');
+    const runner = createRunner({ type: 'claude-code' }, root);
+    await assert.rejects(runner.run({
+      prompt: 'x', cwd: unc, writes: false, signal: new AbortController().signal, timeoutSec: 30, onLog: () => {},
+      meta: { orderId: 'wo-0001', station: 'spec', attempt: 1, kind: 'agent' },
+    }), /network path/);
+  } finally {
+    if (saved === undefined) delete process.env.FOUNDRY_CLAUDE_BIN;
+    else process.env.FOUNDRY_CLAUDE_BIN = saved;
     cleanup(root);
   }
 });

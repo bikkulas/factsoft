@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
-  ConfigError, configPath, dbPath, defaultConfig, detectVerifyCommands, loadConfig, saveConfig, validateConfig,
+  ConfigError, configPath, dbPath, defaultConfig, detectVerifyCommands, loadConfig, parseJson, saveConfig, validateConfig,
 } from '../src/config.ts';
 import type { FactoryConfig } from '../src/types.ts';
 import { cleanup, tmpRoot } from './helpers.ts';
@@ -260,4 +260,43 @@ test('detectVerifyCommands: pyproject.toml', () => {
     writeFileSync(join(dir, 'pyproject.toml'), '[project]\nname = "x"\n');
     assert.deepEqual(detectVerifyCommands(dir), ['pytest']);
   } finally { cleanup(dir); }
+});
+
+test('a UTF-8 byte order mark in front of factory.json or package.json is accepted (Windows editors write one)', () => {
+  const dir = tmp();
+  try {
+    mkdirSync(join(dir, '.foundry'));
+    writeFileSync(configPath(dir), `\uFEFF${JSON.stringify({ name: 'with-bom', baseBranch: 'main' })}`);
+    assert.deepEqual([...readFileSync(configPath(dir)).subarray(0, 3)], [0xef, 0xbb, 0xbf], 'the file really starts with a BOM');
+    assert.equal(loadConfig(dir).name, 'with-bom');
+
+    writeFileSync(join(dir, 'package.json'), `\uFEFF${JSON.stringify({ scripts: { test: 'node --test' } })}`);
+    assert.deepEqual(detectVerifyCommands(dir), ['npm test'], 'the npm test gate is still detected');
+
+    // Still JSON: a BOM anywhere else, or text that is not JSON, is refused as before.
+    writeFileSync(configPath(dir), `\uFEFF\uFEFF{}`);
+    assert.throws(() => loadConfig(dir), /not valid JSON/);
+    assert.throws(() => parseJson('\uFEFF{ broken'), SyntaxError);
+    assert.deepEqual(parseJson('\uFEFF[1]'), [1]);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('loadConfig asks git for the checked-out branch only when the file names no base branch', () => {
+  const dir = tmp();
+  const saved = { PATH: process.env.PATH, Path: process.env.Path };
+  try {
+    mkdirSync(join(dir, '.foundry'));
+    writeFileSync(configPath(dir), JSON.stringify({ baseBranch: 'trunk' }));
+    // With no git to be found, a config that names its base branch loads without starting anything.
+    process.env.PATH = join(dir, 'empty');
+    if (process.env.Path !== undefined) process.env.Path = join(dir, 'empty');
+    assert.equal(loadConfig(dir).baseBranch, 'trunk');
+    assert.equal(defaultConfig(dir).baseBranch, 'main', 'git missing: the documented fallback');
+  } finally {
+    process.env.PATH = saved.PATH;
+    if (saved.Path !== undefined) process.env.Path = saved.Path;
+    cleanup(dir);
+  }
 });

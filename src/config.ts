@@ -1,8 +1,8 @@
 // Factory configuration: the line is data. Lives at <repo>/.foundry/factory.json.
 
-import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, join, resolve } from 'node:path';
+import { gitSync } from './git.ts';
 import { replaceFile } from './platform.ts';
 import type { FactoryConfig, RunnerConfig, StationConfig, StationKind } from './types.ts';
 
@@ -120,22 +120,24 @@ Use FAIL if any finding must be fixed before this change can ship.`;
 
 function detectBaseBranch(repo: string): string {
   try {
-    const out = execFileSync('git', ['-C', repo, 'symbolic-ref', '--quiet', '--short', 'HEAD'], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000,
-    }).trim();
+    // Through gitSync: the resolved git executable, and no console window on Windows.
+    const out = gitSync(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { timeoutMs: 5000 }).stdout.trim();
     // Never adopt a factory order branch as the base.
     if (out && !out.startsWith('foundry/')) return out;
   } catch { /* not a git repo, detached HEAD, or git missing */ }
   return 'main';
 }
 
-/** The default line: spec -> plan -> build -> verify -> review -> ship. `verify.commands` is empty; see detectVerifyCommands. */
-export function defaultConfig(repo: string): FactoryConfig {
+/**
+ * The default line: spec -> plan -> build -> verify -> review -> ship. `verify.commands` is empty; see detectVerifyCommands.
+ * `baseBranch` defaults to the branch the repository has checked out (asks git).
+ */
+export function defaultConfig(repo: string, baseBranch?: string): FactoryConfig {
   const abs = resolve(repo);
   return {
     name: basename(abs) || 'factory',
     repo: abs,
-    baseBranch: detectBaseBranch(abs),
+    baseBranch: baseBranch ?? detectBaseBranch(abs),
     concurrency: 2,
     maxRework: 3,
     runner: 'claude',
@@ -158,7 +160,7 @@ export function detectVerifyCommands(repo: string): string[] {
   const commands: string[] = [];
   if (has('package.json')) {
     try {
-      const pkg: unknown = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+      const pkg: unknown = parseJson(readFileSync(join(dir, 'package.json'), 'utf8'));
       const scripts = isObject(pkg) && isObject(pkg.scripts) ? pkg.scripts : {};
       const test = scripts.test;
       // `npm init` writes a placeholder test script that always fails.
@@ -171,6 +173,15 @@ export function detectVerifyCommands(repo: string): string[] {
   if (has('Cargo.toml')) commands.push('cargo test');
   if (has('go.mod')) commands.push('go test ./...');
   return commands;
+}
+
+/**
+ * JSON.parse that accepts a leading byte order mark. Windows editors
+ * (PowerShell 5 `Set-Content -Encoding UTF8`, Visual Studio, older Notepad)
+ * put one in front of UTF-8 files, and JSON.parse rejects it.
+ */
+export function parseJson(text: string): unknown {
+  return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 }
 
 function isObject(v: unknown): v is Record<string, unknown> {
@@ -380,26 +391,37 @@ export function validateConfig(obj: unknown): FactoryConfig {
  * cloned repository keeps working). Throws if the file is missing or invalid.
  */
 export function loadConfig(dir: string): FactoryConfig {
-  const repo = resolve(dir);
-  const file = configPath(repo);
-  let text: string;
+  return parseConfig(dir, readConfigText(dir));
+}
+
+/** The text of `<dir>/.foundry/factory.json`. Throws if the file is missing or unreadable. */
+export function readConfigText(dir: string): string {
+  const file = configPath(resolve(dir));
   try {
-    text = readFileSync(file, 'utf8');
+    return readFileSync(file, 'utf8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
       throw new Error(`no factory config at ${file} — run "foundry init" in the repository first`);
     }
     throw new Error(`cannot read ${file}: ${(err as Error).message}`);
   }
+}
+
+/** What loadConfig makes of the config file's `text` (for a caller that has to know exactly which text it opened). */
+export function parseConfig(dir: string, text: string): FactoryConfig {
+  const repo = resolve(dir);
+  const file = configPath(repo);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = parseJson(text);
   } catch (err) {
     throw new Error(`${file} is not valid JSON: ${(err as Error).message}`);
   }
   if (!isObject(parsed)) throw new ConfigError(['config must be a JSON object'], file);
   try {
-    return validateConfig({ ...defaultConfig(repo), ...parsed, repo });
+    // git is asked for the checked-out branch only when the file names no base branch.
+    const base = typeof parsed.baseBranch === 'string' ? parsed.baseBranch : undefined;
+    return validateConfig({ ...defaultConfig(repo, base), ...parsed, repo });
   } catch (err) {
     if (err instanceof ConfigError) throw new ConfigError(err.problems, file);
     throw err;

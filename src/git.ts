@@ -12,7 +12,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { gitPlatformEnv, removePath } from './platform.ts';
+import { childEnv, gitPlatformEnv, gitProgram, removePath } from './platform.ts';
 
 const MAX_BUFFER = 64 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -54,13 +54,27 @@ function gitEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
   env.GIT_OPTIONAL_LOCKS = '0';
   env.LC_ALL = 'C';
   // Windows: core.longpaths, so deep worktree paths are not cut off at 260 characters.
-  return gitPlatformEnv({ ...env, ...extra });
+  return childEnv(gitPlatformEnv({ ...env, ...extra }));
+}
+
+/**
+ * The git executable, as an absolute path. Most commands run with an order's
+ * workspace as their directory, and Windows would look there first for a
+ * bare `git`: a `git.exe` written by an agent must never be the one whose
+ * diff the reviewer sees or that makes the ship commit.
+ */
+function gitBinary(args: string[]): string {
+  const file = gitProgram();
+  if (file === null) throw new GitError(args, -1, '', 'git was not found on PATH');
+  return file;
 }
 
 /** Runs `git <args>` in `cwd`; throws GitError on non-zero exit unless `allowFail`. */
 export function git(cwd: string, args: string[], opts: GitOptions = {}): Promise<GitResult> {
   return new Promise((resolvePromise, reject) => {
-    execFile('git', args, {
+    let file: string;
+    try { file = gitBinary(args); } catch (err) { reject(err as Error); return; }
+    execFile(file, args, {
       cwd,
       env: gitEnv(opts.env),
       maxBuffer: MAX_BUFFER,
@@ -83,8 +97,9 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): Promise
 
 /** Synchronous twin of `git()` (used by the synchronous diff helpers). */
 export function gitSync(cwd: string, args: string[], opts: GitOptions = {}): GitResult {
+  const file = gitBinary(args);
   try {
-    const stdout = execFileSync('git', args, {
+    const stdout = execFileSync(file, args, {
       cwd,
       env: gitEnv(opts.env),
       maxBuffer: MAX_BUFFER,
@@ -180,6 +195,17 @@ export async function addExclude(repo: string, pattern = '.foundry/'): Promise<b
   mkdirSync(dirname(file), { recursive: true });
   appendFileSync(file, `${existing && !existing.endsWith('\n') ? '\n' : ''}${pattern}\n`);
   return true;
+}
+
+/**
+ * Files under `.foundry/` that are part of the repository's history or index
+ * (paths relative to `repo`, forward slashes). Foundry keeps that directory
+ * out of git, so anything listed here arrived with a clone or a pull: a
+ * config or database somebody else wrote.
+ */
+export async function trackedFoundryFiles(repo: string): Promise<string[]> {
+  const r = await git(repo, ['-c', 'core.quotepath=false', 'ls-files', '-z', '--', '.foundry']);
+  return r.stdout.split('\0').filter((f) => f.length > 0);
 }
 
 async function isWorktreeAt(workspace: string): Promise<boolean> {

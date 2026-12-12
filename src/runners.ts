@@ -10,7 +10,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  commandSpawn, gitPlatformEnv, isWindows, killProcessTree, resolveCommand, shellSpawn, spawnDetached,
+  childEnv, commandSpawn, gitPlatformEnv, isWindows, killProcessTree, resolveCommand, shellCwdProblem, shellSpawn, spawnDetached,
 } from './platform.ts';
 import type { Runner, RunnerConfig, RunnerRequest, RunnerResult } from './types.ts';
 
@@ -126,7 +126,7 @@ export function runProcess(file: string, args: string[], opts: ProcessOptions): 
     try {
       child = spawn(file, args, {
         cwd: opts.cwd,
-        env: opts.env ?? process.env,
+        env: childEnv(opts.env ?? process.env),   // Windows: never look for programs in cwd
         detached: spawnDetached,      // POSIX: own process group, so we can kill the tree
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
@@ -218,6 +218,8 @@ export function runProcess(file: string, args: string[], opts: ProcessOptions): 
  * long-path setting, so git commands inside deep worktrees work.
  */
 export function runShell(command: string, opts: ProcessOptions): Promise<ProcessResult> {
+  const problem = shellCwdProblem(opts.cwd);
+  if (problem) return Promise.reject(new RunnerError(problem));
   const spec = shellSpawn(command);
   return runProcess(spec.file, spec.args, {
     ...opts,
@@ -335,6 +337,9 @@ function claudeRunner(cfg: RunnerConfig): Runner {
         }
         try {
           spec = commandSpawn(found, spec.args);
+          // The npm shim is a batch file: cmd.exe would start it in the Windows directory.
+          const problem = spec.file === found ? null : shellCwdProblem(req.cwd);
+          if (problem) throw new Error(problem);
         } catch (e) {
           throw new RunnerError(`cannot start ${found}: ${(e as Error).message}`);
         }

@@ -36,6 +36,48 @@ function comspec(env: Env): string {
 }
 
 /**
+ * Windows looks in the current directory before PATH when a program is
+ * started by a bare name: cmd.exe does it for every command it runs, and
+ * libuv does it for the program Node spawns. Children are started in a
+ * workspace an agent may have written to, so a `git.exe` or `node.cmd`
+ * planted there would be run in place of the real one. Windows turns that
+ * lookup off for a process that has this variable in its environment
+ * (NeedCurrentDirectoryForExePath); any value counts.
+ */
+export const NO_CWD_SEARCH = 'NoDefaultCurrentDirectoryInExePath';
+
+/** `env` with the current-directory program lookup turned off (Windows; elsewhere `env` unchanged). */
+export function childEnv(env: Env, platform: NodeJS.Platform = process.platform): Env {
+  if (platform !== 'win32' || envGet(env, NO_CWD_SEARCH, 'win32') !== undefined) return env;
+  return { ...env, [NO_CWD_SEARCH]: '1' };
+}
+
+// For this process too: libuv consults the variable when it resolves the
+// program of a spawn, and every child that inherits process.env gets it.
+if (isWindows && envGet(process.env, NO_CWD_SEARCH) === undefined) process.env[NO_CWD_SEARCH] = '1';
+
+/** True for a Windows UNC path (`\\server\share\…`, `\\wsl.localhost\…`, `\\?\UNC\…`); drive paths, also `\\?\C:\…`, are not. */
+export function isUncPath(path: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== 'win32') return false;
+  const p = path.replace(/\//g, '\\');
+  if (/^\\\\[?.]\\UNC\\/i.test(p)) return true;
+  return /^\\\\[^\\?.]/.test(p);
+}
+
+/**
+ * Why a command line cannot be run in `cwd`, or null. cmd.exe cannot have a
+ * UNC path as its current directory: it prints a warning and runs the
+ * command in the Windows directory instead, so a gate would test nothing (or
+ * the wrong thing) and an agent started through a batch shim would work
+ * outside its workspace.
+ */
+export function shellCwdProblem(cwd: string, platform: NodeJS.Platform = process.platform): string | null {
+  if (!isUncPath(cwd, platform)) return null;
+  return `${cwd} is a network path (it starts with \\\\), and the Windows command shell cannot run commands there. ` +
+    'Map the share to a drive letter (for example "net use Z: \\\\server\\share") and open the repository through that drive.';
+}
+
+/**
  * The shell that runs a command line (gate commands, the command runner):
  * `sh -c <command>` on POSIX, `cmd.exe /d /s /c "<command>"` on Windows.
  * With /s cmd strips exactly the outer pair of quotes and runs the rest
@@ -108,8 +150,9 @@ export interface ResolveOptions {
  * would: PATH on POSIX; PATH x PATHEXT on Windows (`claude` -> `claude.exe`
  * or the npm shim `claude.cmd`; an extension-less file is never a program
  * there). A name containing a path separator is checked as given (plus
- * PATHEXT on Windows). The current directory is never searched: runs start
- * in a workspace an agent may have written to. Returns null when not found.
+ * PATHEXT on Windows). The current directory and relative PATH entries are
+ * never searched: runs start in a workspace an agent may have written to.
+ * Returns null when not found.
  */
 export function resolveCommand(name: string, opts: ResolveOptions = {}): string | null {
   const platform = opts.platform ?? process.platform;
@@ -119,7 +162,7 @@ export function resolveCommand(name: string, opts: ResolveOptions = {}): string 
     const ok = opts.isFile ?? isExecutableDefault;
     if (name.includes('/')) return ok(name) ? name : null;
     for (const dir of (env.PATH ?? '').split(posix.delimiter)) {
-      if (!dir) continue;
+      if (!dir || !posix.isAbsolute(dir)) continue;
       const candidate = posix.join(dir, name);
       if (ok(candidate)) return candidate;
     }
@@ -146,6 +189,19 @@ export function resolveCommand(name: string, opts: ResolveOptions = {}): string 
     }
   }
   return null;
+}
+
+let gitCache: { key: string; path: string | null } | null = null;
+
+/**
+ * The absolute path of git, found once per PATH value with resolveCommand, so
+ * that a `git` sitting in the directory a command runs in (an order's
+ * workspace) is never what gets started. Null when git is not installed.
+ */
+export function gitProgram(env: Env = process.env): string | null {
+  const key = `${envGet(env, 'PATH') ?? ''}\0${envGet(env, 'PATHEXT') ?? ''}`;
+  if (gitCache?.key !== key) gitCache = { key, path: resolveCommand('git', { env }) };
+  return gitCache.path;
 }
 
 function taskkillPath(): string {
