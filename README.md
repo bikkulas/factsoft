@@ -49,6 +49,12 @@ The first screen offers:
   without a factory, Foundry shows what it would create (the settings file
   `.foundry\factory.json`, with the test commands it detected, and one line in
   `.git\info\exclude`) and asks before doing it.
+  If the repository already has a factory that this copy of Foundry has not
+  opened before (you cloned or copied it, or its settings file has changed
+  since), Foundry first shows the commands those settings would run and how
+  many work orders are already waiting in it, and opens it only after
+  **Trust and open**. A repository whose git history contains Foundry's own
+  working files (its database) is not opened at all.
 - **Recent factories** — the repositories you opened before.
 - **This computer** — whether Git and Claude Code were found, and where to get
   them if not.
@@ -74,9 +80,12 @@ time.
 Everything else in this document (the line, runners, `factory.json`, the
 [security notes](#security)) applies to the app as well: it runs the same
 factory and shows the same dashboard as `foundry serve`, on a port of
-`127.0.0.1` it picks itself. The notes in [Windows](#windows) about `cmd.exe`
+`127.0.0.1` it picks itself. Unlike `foundry serve`, the app's server answers
+only its own window: every API request needs a secret that is generated for
+each launch and handed to the window as a cookie, so other programs and other
+users logged on to the same computer get `401`. The notes in [Windows](#windows) about `cmd.exe`
 gate commands and how `claude` is found apply too. The app keeps its own
-settings (recent factories, window position, a log file `main.log`) in
+settings (recent factories, the factories you chose to trust, window position, a log file `main.log`) in
 `%APPDATA%\Foundry`; a factory's data stays in its repository's `.foundry`
 folder.
 
@@ -124,7 +133,7 @@ is up to you (or use `shipMode: "merge"`, below).
 | Command | |
 |---|---|
 | `foundry init [repo] [--force]` | Write `.foundry/factory.json`, add `.foundry/` to `.git/info/exclude` |
-| `foundry serve [repo] [--port 4317] [--host 127.0.0.1]` | Run the factory and the dashboard |
+| `foundry serve [repo] [--port 4317] [--host 127.0.0.1] [--allow-tracked-config]` | Run the factory and the dashboard |
 | `foundry submit [repo] --title T (--request R \| --file path)` | Queue an order (`--file -` reads stdin) |
 | `foundry status [repo] [--json]` | Orders and metrics |
 | `foundry demo [--port 4317] [--keep]` | The demo above |
@@ -223,15 +232,25 @@ JSON; errors are `{ "error": "..." }`.
 - **Gate commands are trusted operator config.** They run through the shell
   (`sh -c`, or `cmd.exe /c` on Windows) as your user, on code an agent just wrote (`npm test` executes that code).
   Anyone who can edit `.foundry/factory.json` can run commands as you. The
-  file is local (`.foundry/` is git-ignored) and is never taken from an order.
-- **The server has no authentication.** It binds `127.0.0.1` by default,
+  file is never taken from an order, and Foundry keeps `.foundry/` out of git
+  through `.git/info/exclude`. That exclusion is local, so a repository you
+  clone can still have a `.foundry/` that somebody else committed. Foundry
+  does not run it unasked: `foundry serve` refuses a repository in which git
+  tracks `.foundry/factory.json` unless you pass `--allow-tracked-config`
+  (read the file first), and refuses outright when git tracks anything else
+  under `.foundry/` (a database of waiting orders). The Windows app shows the
+  commands and asks, as described under [Windows app](#windows-app).
+- **`foundry serve` has no authentication.** It binds `127.0.0.1` by default,
   refuses requests whose `Host` header is not a loopback name (DNS rebinding)
   and refuses cross-origin requests to the API: writes always, and reads when
   the browser marks them cross-site (`Origin` / `Sec-Fetch-Site`), so a web
   page you visit can neither drive the factory nor make it do work. With `--host` set to a non-loopback address
   the Host check is off and anyone who can reach the port can submit orders,
   which per the first point means running commands. Put it behind something
-  that authenticates if you do that.
+  that authenticates if you do that. Even on `127.0.0.1` the port is open to
+  every program and every user on the machine, which matters on a shared
+  computer (a terminal server); the Windows app closes that with a per-launch
+  secret, `foundry serve` does not.
 - Order text and agent output are untrusted; the dashboard inserts them as
   text only and makes no external requests.
 
@@ -239,7 +258,9 @@ JSON; errors are `{ "error": "..." }`.
 
 - One factory per repository, and one `foundry serve` per factory: a second
   server on the same repository refuses to start while the first is running.
-  (After a crash the lock is released as soon as that process is gone.)
+  The lock is an operating-system file lock (`.foundry/foundry.db.lock`), so
+  after a crash, a forced kill or a Windows logoff it is free as soon as that
+  process is gone, whatever process is given the same id afterwards.
 - Review is another model run. It catches omissions and obvious mistakes; it is
   not a substitute for the gates or for a human approval station where the
   change matters.
@@ -276,9 +297,26 @@ Bash is not used). What differs from Linux/macOS:
   native `claude.exe` and the npm shim `claude.cmd` work. The shim is a batch
   file and has to go through `cmd.exe`; Foundry quotes every argument itself
   and refuses a `model` value containing `"`, `%`, `!` or control characters
-  rather than let cmd interpret it. The prompt always travels on stdin. The
-  workspace directory is never searched for the program. `FOUNDRY_CLAUDE_BIN`
-  overrides the name or path.
+  rather than let cmd interpret it. The prompt always travels on stdin.
+  `FOUNDRY_CLAUDE_BIN` overrides the name or path.
+- **Programs are never taken from the workspace.** Windows normally looks in
+  the current directory before PATH, and an order's workspace holds files an
+  agent wrote. Foundry starts `git` and `claude` by the full path it found on
+  PATH, and runs every child process with
+  `NoDefaultCurrentDirectoryInExePath` set, so `cmd.exe` (gate commands, the
+  `command` runner, the `claude.cmd` shim calling `node`) does not pick up a
+  `git.exe` or `node.cmd` lying in the workspace either. The consequence for
+  your gate commands: a script in the repository has to be named with its
+  directory, `.\build.cmd` or `scripts\check.cmd`, not just `build`, the same
+  as `./build.sh` on Linux.
+- **Network paths.** `cmd.exe` cannot run commands in a UNC directory
+  (`\\server\share\…`, `\\wsl.localhost\…`): it silently runs them in the
+  Windows directory instead. Foundry therefore refuses a repository on such a
+  path and says so; map the share to a drive letter (`net use Z:
+  \\server\share`) and open the repository through the drive.
+- **Byte order marks.** `factory.json` and `package.json` may start with a
+  UTF-8 BOM (PowerShell 5 `Set-Content -Encoding UTF8`, Visual Studio and
+  older Notepad write one); it is ignored.
 - **Stopping.** Ctrl+C (and Ctrl+Break, or closing the console window) stops
   `foundry serve` gracefully. Windows cannot send a signal to another process:
   ending it from Task Manager or with `taskkill` kills it outright, and its
@@ -346,7 +384,9 @@ step (the uninstaller); the authoritative build is the release workflow.
 is pushed (the tag is the version), or manually. It typechecks and tests the
 core, builds the installer, runs the smoke test against the packaged app,
 installs the installer silently and runs the smoke test again against the
-installed app, and only then attaches `Foundry-Setup-1.2.3.exe` to the GitHub
+installed app (the smoke test runs the demo, checks that the API refuses a
+request without the launch secret, and opens a repository with foreign
+factory settings through the confirmation dialog), and only then attaches `Foundry-Setup-1.2.3.exe` to the GitHub
 Release of the tag. A manual run without a tag builds and tests only; the
 installer is a workflow artifact either way. Failures are published as
 `::error::` annotations with the reason.

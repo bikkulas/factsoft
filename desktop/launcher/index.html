@@ -101,6 +101,13 @@
           <div><dt>Checks</dt><dd id="plan-verify"></dd></div>
         </dl>
       </div>
+      <div id="confirm-trust" hidden>
+        <p id="trust-intro"></p>
+        <div class="note note-bad" id="trust-tracked" hidden>These settings are part of the repository’s git history: they came with the repository and were not written on this computer. Open it only if you trust where it comes from.</div>
+        <p class="muted" id="trust-none" hidden>These settings contain no commands of their own.</p>
+        <ul class="commands mono" id="trust-commands" hidden></ul>
+        <p id="trust-orders" hidden></p>
+      </div>
       <ul class="warnings" id="confirm-warnings" hidden></ul>
       <div class="dialog-actions">
         <button type="button" class="btn" id="confirm-cancel">Cancel</button>

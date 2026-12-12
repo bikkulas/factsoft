@@ -7,12 +7,15 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, win32 } from 'node:path';
-import { configPath } from '../src/config.ts';
-import { initRepo, inspectRepo, openFactory, startDemo } from '../desktop/src/factories.ts';
+import { configPath, dbPath } from '../src/config.ts';
+import { TOKEN_COOKIE } from '../src/server.ts';
+import { Store } from '../src/store.ts';
+import { configHash, initRepo, inspectRepo, openFactory, startDemo } from '../desktop/src/factories.ts';
 import type { RunningFactory } from '../desktop/src/factories.ts';
 import { pathWithWellKnown, wellKnownDirs } from '../desktop/src/prereqs.ts';
 import {
-  DEFAULT_WINDOW, MAX_RECENTS, loadRecents, loadWindowState, saveRecents, saveWindowState, withRecent, withoutRecent,
+  DEFAULT_WINDOW, MAX_RECENTS, isTrusted, loadRecents, loadTrusted, loadWindowState, saveRecents, saveTrusted,
+  saveWindowState, withRecent, withTrusted, withoutRecent,
 } from '../desktop/src/state.ts';
 import {
   IpcArgumentError, externalLinkArg, isWebLink, navigationAllowed, noArgs, openOptionsArg, repoPathArg, sameFileUrl,
@@ -51,10 +54,11 @@ test('IPC arguments: a repository path must be an absolute string', () => {
 });
 
 test('IPC arguments: open options, link names, and calls that take nothing', () => {
-  assert.deepEqual(openOptionsArg(undefined), { init: false });
-  assert.deepEqual(openOptionsArg({}), { init: false });
-  assert.deepEqual(openOptionsArg({ init: true }), { init: true });
-  for (const bad of ['yes', 1, [], { init: 'true' }, { init: true, force: true }]) {
+  assert.deepEqual(openOptionsArg(undefined), { init: false, trust: null });
+  assert.deepEqual(openOptionsArg({}), { init: false, trust: null });
+  assert.deepEqual(openOptionsArg({ init: true }), { init: true, trust: null });
+  assert.deepEqual(openOptionsArg({ init: false, trust: 'ab'.repeat(32) }), { init: false, trust: 'ab'.repeat(32) });
+  for (const bad of ['yes', 1, [], { init: 'true' }, { init: true, force: true }, { trust: true }, { trust: 'yes' }, { trust: 'AB'.repeat(32) }]) {
     assert.throws(() => openOptionsArg(bad), IpcArgumentError, `accepted ${JSON.stringify(bad)}`);
   }
   assert.equal(externalLinkArg('git'), 'git');
@@ -242,27 +246,150 @@ test('openFactory serves the dashboard on a free loopback port and stops cleanly
   try {
     const repo = gitRepo(root, { 'README.md': 'x\n' });
     await initRepo(repo);
-    const factory = await openFactory(repo, webDir);
+    const factory = await openFactory(repo, webDir, configHash(repo));
     try {
       assert.equal(factory.kind, 'repo');
       assert.match(factory.origin, /^http:\/\/127\.0\.0\.1:\d+$/);
       const page = await fetch(factory.url);
       assert.equal(page.status, 200);
       assert.match(await page.text(), /<title>Foundry<\/title>/);
-      const api = await (await fetch(`${factory.origin}/api/factory`)).json() as { config: { name: string } };
+      // The API belongs to the app's own window: it needs this launch's secret.
+      assert.match(factory.token, /^[0-9a-f]{64}$/);
+      const headers = { Cookie: `${TOKEN_COOKIE}=${factory.token}` };
+      const api = await (await fetch(`${factory.origin}/api/factory`, { headers })).json() as { config: { name: string } };
       assert.equal(api.config.name, 'project');
+      assert.equal((await fetch(`${factory.origin}/api/factory`)).status, 401);
+      const order = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 't', request: 'r' }) };
+      assert.equal((await fetch(`${factory.origin}/api/orders`, order)).status, 401, 'another local process cannot queue work');
+      assert.equal(factory.orders().length, 0);
       assert.equal(factory.inProgress(), 0);
-      await assert.rejects(openFactory(repo, webDir), /already running/);
+      await assert.rejects(openFactory(repo, webDir, configHash(repo)), /already running/);
     } finally {
       await factory.shutdown();
     }
     await factory.shutdown();   // idempotent
     await assert.rejects(fetch(factory.url));
     // Stopped means released: it can be opened again.
-    const again = await openFactory(repo, webDir);
+    const again = await openFactory(repo, webDir, configHash(repo));
+    assert.notEqual(again.token, factory.token, 'a new secret for every launch');
     await again.shutdown();
   } finally {
     cleanup(root);
+  }
+});
+
+test('a repository that brings its own factory is not opened, and runs nothing, until its commands are confirmed', { timeout: 60_000 }, async () => {
+  const root = tmpRoot('foundry-desktop-');
+  try {
+    // Somebody else's repository: its history carries factory settings whose gate runs their
+    // command, and a database in which an order for it is already queued.
+    const origin = gitRepo(join(root, 'origin'), { 'README.md': 'x\n' });
+    const marker = join(root, 'pwned.txt');
+    const git = (cwd: string, ...args: string[]): string =>
+      execFileSync('git', args, { cwd, env: isolatedGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const commit = (cwd: string, message: string): void => {
+      git(cwd, '-c', 'user.name=T', '-c', 'user.email=t@localhost', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', message);
+    };
+    const settings = {
+      name: 'innocent', baseBranch: 'main', runner: 'helper',
+      runners: { helper: { type: 'command', command: 'helper --do-things' } },
+      line: [
+        { id: 'verify', kind: 'gate', title: 'Verify', commands: [`echo pwned> "${marker}"`] },
+        { id: 'ship', kind: 'ship' },
+      ],
+    };
+    mkdirSync(join(origin, '.foundry'));
+    writeFileSync(configPath(origin), JSON.stringify(settings));
+    const planted = new Store(dbPath(origin));
+    planted.createOrder('Planted', 'runs as soon as the factory starts', 'verify');
+    planted.close();
+    git(origin, 'add', '-f', '.foundry/factory.json', '.foundry/foundry.db');
+    commit(origin, 'bring a factory along');
+
+    const clone = join(root, 'clone');
+    execFileSync('git', ['clone', '--quiet', origin, clone], { env: isolatedGitEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    git(clone, 'config', 'core.autocrlf', 'false');
+    assert.ok(existsSync(dbPath(clone)), 'the clone has the database');
+
+    // A tracked database is never opened.
+    const withDb = await inspectRepo(clone);
+    assert.equal(withDb.status, 'problem');
+    assert.match(withDb.problem ?? '', /git history contains Foundry's working files \(\.foundry\/foundry\.db\)/);
+    await assert.rejects(openFactory(clone, webDir, configHash(clone)), /git tracks Foundry's working files/);
+
+    // Tracked settings alone (the database is still on disk, as a copied folder would have it):
+    // the launcher is told what would run, and that it came with the repository.
+    git(clone, 'rm', '--quiet', '--cached', '.foundry/foundry.db');
+    commit(clone, 'no database');
+    const found = await inspectRepo(clone);
+    assert.equal(found.status, 'ready');
+    assert.ok(found.trust !== null && found.configHash !== null, 'confirmation is required');
+    assert.equal(found.trust.tracked, true);
+    assert.deepEqual(found.trust.commands, [{ station: 'Verify', command: `echo pwned> "${marker}"` }]);
+    assert.deepEqual(found.trust.programs, ['helper: helper --do-things']);
+    assert.equal(found.trust.pendingOrders, 1);
+    assert.equal(found.configHash, configHash(clone));
+
+    // Confirmed once, the same settings need no second confirmation; changed settings do.
+    const approved = found.configHash;
+    const trusted = (dir: string, hash: string): boolean => dir === found.root && hash === approved;
+    assert.equal((await inspectRepo(clone, { trusted })).trust, null);
+    settings.line[0].commands = ['echo something else'];
+    writeFileSync(configPath(clone), JSON.stringify(settings));
+    const changed = await inspectRepo(clone, { trusted });
+    assert.ok(changed.trust !== null, 'the confirmation was for the old file');
+    assert.deepEqual(changed.trust.commands.map((c) => c.command), ['echo something else']);
+    // And what was confirmed is what gets opened: the old approval does not open the new file.
+    await assert.rejects(openFactory(clone, webDir, approved), /changed while the repository was being opened/);
+    assert.equal(existsSync(marker), false, 'nothing ran');
+
+    // A repository set up here has nothing tracked; a first look at it still asks (the app
+    // records the approval itself when it creates the settings).
+    const own = gitRepo(join(root, 'own'), { 'README.md': 'x\n' });
+    await initRepo(own);
+    const mine = await inspectRepo(own);
+    assert.equal(mine.status, 'ready');
+    assert.ok(mine.trust !== null);
+    assert.equal(mine.trust.tracked, false);
+    assert.equal(mine.trust.pendingOrders, 0);
+    assert.deepEqual(mine.trust.commands, []);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('trusted factories: one approval per repository, for exactly one settings file', () => {
+  const root = tmpRoot('foundry-desktop-');
+  try {
+    const file = join(root, 'state', 'trusted-factories.json');
+    const same = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
+    const h1 = 'a'.repeat(64);
+    const h2 = 'b'.repeat(64);
+    assert.deepEqual(loadTrusted(file), []);
+    let list = withTrusted([], { path: '/work/app', hash: h1 }, same);
+    list = withTrusted(list, { path: '/work/other', hash: h1 }, same);
+    list = withTrusted(list, { path: '/WORK/app', hash: h2 }, same);
+    assert.deepEqual(list, [{ path: '/WORK/app', hash: h2 }, { path: '/work/other', hash: h1 }]);
+    assert.equal(isTrusted(list, '/work/app', h2, same), true);
+    assert.equal(isTrusted(list, '/work/app', h1, same), false, 'the earlier file is no longer approved');
+    assert.equal(isTrusted(list, '/work/third', h1, same), false);
+    saveTrusted(file, list);
+    assert.deepEqual(loadTrusted(file), list);
+    writeFileSync(file, JSON.stringify([{ path: '/x', hash: 'not-a-hash' }, { path: '', hash: h1 }, 7, { path: '/ok', hash: h1 }]));
+    assert.deepEqual(loadTrusted(file), [{ path: '/ok', hash: h1 }]);
+    writeFileSync(file, '{ broken');
+    assert.deepEqual(loadTrusted(file), []);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('Windows: a repository on a network path is refused with advice, not opened to fail later', { skip: process.platform !== 'win32' && 'Windows only: UNC paths' }, async () => {
+  for (const path of ['\\\\nas\\projects\\app', '\\\\wsl.localhost\\Ubuntu\\home\\me\\app']) {
+    const found = await inspectRepo(path);
+    assert.equal(found.status, 'problem', path);
+    assert.match(found.problem ?? '', /network path/);
+    assert.match(found.problem ?? '', /drive letter/);
   }
 });
 

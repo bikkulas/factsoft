@@ -2,6 +2,7 @@
 // dashboard in web/. Localhost-only by default, with Host and Origin checks
 // so a web page in the operator's browser cannot drive the factory.
 
+import { timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { createReadStream } from 'node:fs';
@@ -52,7 +53,18 @@ export interface ServerOptions {
   host?: string;
   /** Directory of the static dashboard (default: `web/` next to `src/`). */
   webDir?: string;
+  /**
+   * A secret every `/api/*` request must present, as the cookie
+   * `foundry_token` or the header `X-Foundry-Token`; without it the answer
+   * is 401. For an embedder that is the only legitimate client (the desktop
+   * app gives the cookie to its own window): the port is reachable by every
+   * local process and every user logged on to the machine.
+   */
+  token?: string;
 }
+
+/** Name of the cookie (and, as `X-Foundry-Token`, the header) that carries `ServerOptions.token`. */
+export const TOKEN_COOKIE = 'foundry_token';
 
 export interface FoundryServer {
   listen(): Promise<{ port: number }>;
@@ -193,6 +205,8 @@ export function createServer(engine: Engine, opts: ServerOptions = {}): FoundryS
     throw new Error(`invalid port: ${String(opts.port)}`);
   }
   const enforceLocalHost = isLoopbackBind(host);
+  if (opts.token !== undefined && opts.token.length < 16) throw new Error('token must be at least 16 characters');
+  const token = opts.token === undefined ? null : Buffer.from(opts.token, 'utf8');
   const webDir = resolve(opts.webDir ?? join(fileURLToPath(new URL('.', import.meta.url)), '..', 'web'));
   const streams = new Set<ServerResponse>();   // every open event stream, replaying or live
   const live = new Set<ServerResponse>();      // those past their replay, receiving engine events
@@ -485,6 +499,23 @@ export function createServer(engine: Engine, opts: ServerOptions = {}): FoundryS
     }
   }
 
+  /** Throws HttpError(401) unless the request carries the server's token (when it has one). */
+  function checkToken(req: IncomingMessage): void {
+    if (token === null) return;
+    const offered: string[] = [];
+    const header = req.headers['x-foundry-token'];
+    if (typeof header === 'string') offered.push(header);
+    for (const part of (req.headers.cookie ?? '').split(';')) {
+      const eq = part.indexOf('=');
+      if (eq !== -1 && part.slice(0, eq).trim() === TOKEN_COOKIE) offered.push(part.slice(eq + 1).trim());
+    }
+    const ok = offered.some((value) => {
+      const given = Buffer.from(value, 'utf8');
+      return given.length === token.length && timingSafeEqual(given, token);
+    });
+    if (!ok) throw new HttpError(401, 'unauthorized: this factory only answers its own window');
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       let url: URL | null = null;
@@ -494,6 +525,7 @@ export function createServer(engine: Engine, opts: ServerOptions = {}): FoundryS
       // Decided on the parsed path, exactly as the dispatch below does.
       const isApi = url === null || url.pathname === '/api' || url.pathname.startsWith('/api/');
       checkOrigin(req, isApi);
+      if (isApi) checkToken(req);
       if (url === null) throw new HttpError(400, 'malformed URL');
       // new URL() resolves dot segments; refuse them outright in the raw target instead.
       const rawPath = (req.url ?? '/').split('?')[0];

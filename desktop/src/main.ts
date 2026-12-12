@@ -8,12 +8,14 @@ import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from '
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { samePath } from '../../src/platform.ts';
-import { initRepo, inspectRepo, openFactory, startDemo } from './factories.ts';
+import { TOKEN_COOKIE } from '../../src/server.ts';
+import { configHash, initRepo, inspectRepo as inspectFolder, openFactory, startDemo } from './factories.ts';
 import type { Inspection, RunningFactory } from './factories.ts';
 import { checkPrereqs } from './prereqs.ts';
 import { runSmoke } from './smoke.ts';
 import {
-  loadRecents, loadWindowState, saveRecents, saveWindowState, withRecent, withoutRecent,
+  isTrusted, loadRecents, loadTrusted, loadWindowState, saveRecents, saveTrusted, saveWindowState, withRecent,
+  withTrusted, withoutRecent,
 } from './state.ts';
 import type { WindowState } from './state.ts';
 import {
@@ -44,6 +46,7 @@ const launcherUrl = pathToFileURL(launcherFile).href;
 const userData = app.getPath('userData');
 const recentsFile = join(userData, 'recent-factories.json');
 const windowFile = join(userData, 'window-state.json');
+const trustedFile = join(userData, 'trusted-factories.json');
 const logFile = join(userData, 'main.log');
 
 let win: BrowserWindow | null = null;
@@ -62,6 +65,16 @@ function log(message: string): void {
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** inspectRepo that knows which settings files the user already agreed to run. */
+function inspectRepo(folder: string): Promise<Inspection> {
+  const trusted = loadTrusted(trustedFile);
+  return inspectFolder(folder, { trusted: (root, hash) => isTrusted(trusted, root, hash, samePath) });
+}
+
+function rememberTrust(root: string, hash: string): void {
+  saveTrusted(trustedFile, withTrusted(loadTrusted(trustedFile), { path: root, hash }, samePath));
 }
 
 // ------------------------------------------------------------------ window
@@ -125,6 +138,16 @@ function createWindow(): BrowserWindow {
   });
   w.on('closed', () => { win = null; });
 
+  // Windows is logging off or shutting down. Electron emits no quit events for that, and the
+  // process is ended whether or not anything here finishes: abort the runs (their process trees
+  // are killed) so nothing is left working in a session that is going away. The engine's lock
+  // is an operating-system lock and goes with the process.
+  w.on('session-end', () => {
+    log('the Windows session is ending: stopping the factory');
+    closeAllowed = true;
+    void stopCurrent();
+  });
+
   // Pages stay where they are: the launcher, or the open factory's own origin.
   // Web links go to the user's browser; anything else goes nowhere.
   const guard = (event: { preventDefault(): void }, url: string): void => {
@@ -166,6 +189,10 @@ async function showFactory(factory: RunningFactory): Promise<void> {
       log(`factory error: ${text('message')}`);
     }
   });
+  // The server answers /api/* only with this launch's secret; the window gets it as a cookie pages cannot read.
+  await session.defaultSession.cookies.set({
+    url: factory.origin, name: TOKEN_COOKIE, value: factory.token, httpOnly: true, sameSite: 'strict',
+  });
   if (win) await win.loadURL(factory.url);
 }
 
@@ -176,6 +203,7 @@ async function stopCurrent(): Promise<void> {
   const factory = current;
   if (!factory) return;
   current = null;
+  void session.defaultSession.cookies.remove(factory.origin, TOKEN_COOKIE).catch(() => { /* gone with the session */ });
   win?.setProgressBar(2);   // indeterminate
   win?.setTitle('Stopping the factory… — Foundry');
   let timer: NodeJS.Timeout | undefined;
@@ -402,7 +430,7 @@ function registerIpc(): void {
 
   handle('launcher:open', fromLauncher, async (path, options) => {
     const folder = repoPathArg(path);
-    const { init } = openOptionsArg(options);
+    const { init, trust } = openOptionsArg(options);
     // Decided on what is on disk now, not on what the page was shown earlier.
     const found = await inspectRepo(folder);
     if (found.status === 'problem' || found.root === null) {
@@ -411,13 +439,22 @@ function registerIpc(): void {
     if (found.status === 'needs-init' && !init) {
       return { ok: false, error: 'This repository has no factory yet.' };
     }
+    // Settings this app did not write (or that changed since) run only after the user saw their commands.
+    if (found.trust !== null && trust !== found.configHash) {
+      return { ok: false, error: 'The commands of this factory have to be confirmed before it is opened.' };
+    }
     const root = found.root;
     return opening(`open ${root}`, async () => {
+      let hash = found.configHash;
       if (found.status === 'needs-init') {
         await initRepo(root);
+        hash = configHash(root);
         log(`initialised a factory in ${root}`);
       }
-      return openFactory(root, webDir);
+      if (hash === null) throw new Error('This folder cannot be opened.');
+      const factory = await openFactory(root, webDir, hash);
+      rememberTrust(root, hash);
+      return factory;
     });
   });
 
@@ -495,6 +532,7 @@ if (!app.requestSingleInstanceLock()) {
         window: win,
         log,
         resultFile: process.env.FOUNDRY_SMOKE_RESULT || join(userData, 'smoke-result.json'),
+        recentsFile,
         currentFactory: () => current,
       });
       await stopCurrent();

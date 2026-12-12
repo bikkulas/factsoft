@@ -1,6 +1,6 @@
 {
   "name": "foundry",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A software factory: work orders in, verified and reviewed commits out.",
   "type": "module",
   "private": true,

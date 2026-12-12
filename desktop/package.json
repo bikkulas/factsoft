@@ -1,7 +1,7 @@
 {
   "name": "foundry",
   "productName": "Foundry",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Foundry \u2014 a software factory: work orders in, verified and reviewed commits out.",
   "author": "Foundry",

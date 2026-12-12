@@ -9,7 +9,7 @@ import { connect } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Engine } from '../src/engine.ts';
-import { createServer } from '../src/server.ts';
+import { TOKEN_COOKIE, createServer } from '../src/server.ts';
 import type { FoundryServer } from '../src/server.ts';
 import { samePath } from '../src/platform.ts';
 import { Store } from '../src/store.ts';
@@ -367,6 +367,73 @@ describe('human decision, cancel and retry over HTTP', () => {
     assert.equal((await call(rig.port, 'POST', `/api/orders/${id}/decision`, { body: { approve: true } })).status, 200);
     await rig.engine.idle();
     assert.equal((await call(rig.port, 'GET', `/api/orders/${id}`)).json.order.status, 'shipped');
+  });
+});
+
+// -------------------------------------------------------------------- token
+
+describe('a server with a token answers the API only to requests that carry it', () => {
+  const token = 'f'.repeat(64);
+  let engine: Engine;
+  let store: Store;
+  let server: FoundryServer;
+  let port = 0;
+  before(async () => {
+    store = new Store(':memory:');
+    engine = new Engine(makeConfig(makeRepo(), true), store, { runners: { mock: builder }, pollMs: 50 });
+    server = createServer(engine, { port: 0, token });
+    ({ port } = await server.listen());
+    engine.start();
+  });
+  after(async () => {
+    await server.close();
+    await engine.stop();
+    store.close();
+  });
+
+  test('no token, or a wrong one: 401 on every API route, and nothing happens', async () => {
+    const body = { title: 'From another user on this machine', request: 'run something as you' };
+    // A local process that is not a browser sends no Origin: the origin checks alone let it through.
+    const plain = await call(port, 'POST', '/api/orders', { body });
+    assert.equal(plain.status, 401);
+    assert.match(plain.json.error, /unauthorized/);
+    const wrong: Array<Record<string, string>> = [
+      { Cookie: `${TOKEN_COOKIE}=${'e'.repeat(64)}` },
+      { Cookie: `${TOKEN_COOKIE}=` },
+      { Cookie: `other=${token}` },
+      { 'X-Foundry-Token': token.slice(0, 63) },
+      { Authorization: `Bearer ${token}` },
+    ];
+    for (const headers of wrong) {
+      assert.equal((await call(port, 'POST', '/api/orders', { body, headers })).status, 401, JSON.stringify(headers));
+    }
+    for (const path of ['/api/factory', '/api/orders', '/api/events', '/api/stream', '/api/orders/wo-0001/diff', '/api/nope']) {
+      assert.equal((await call(port, 'GET', path)).status, 401, path);
+    }
+    assert.equal((await call(port, 'POST', '/api/orders/wo-0001/decision', { body: { approve: true } })).status, 401);
+    assert.equal(store.listOrders().length, 0, 'no order was created');
+  });
+
+  test('the cookie or the header opens the API; the dashboard files need neither', async () => {
+    const cookie = { Cookie: `theme=dark; ${TOKEN_COOKIE}=${token}` };
+    assert.equal((await call(port, 'GET', '/api/factory', { headers: cookie })).status, 200);
+    const created = await call(port, 'POST', '/api/orders', { body: { title: 'Mine', request: 'x' }, headers: cookie });
+    assert.equal(created.status, 201);
+    assert.equal((await call(port, 'GET', `/api/orders/${created.json.id}`, { headers: { 'X-Foundry-Token': token } })).status, 200);
+    const stream = await openStream(port, cookie);
+    assert.match(stream.contentType, /text\/event-stream/);
+    stream.close();
+    assert.equal((await call(port, 'GET', '/')).status, 200);
+    assert.equal((await call(port, 'GET', '/app.js')).status, 200);
+    // The token does not replace the origin checks.
+    const cross = await call(port, 'POST', '/api/orders', {
+      body: { title: 't', request: 'r' }, headers: { ...cookie, Origin: 'http://evil.example' },
+    });
+    assert.equal(cross.status, 403);
+  });
+
+  test('a token has to be long enough to be a secret', () => {
+    assert.throws(() => createServer(engine, { port: 0, token: 'short' }), /at least 16/);
   });
 });
 
@@ -847,6 +914,37 @@ describe('CLI', () => {
       if (first.exitCode === null && first.signalCode === null) first.kill('SIGKILL');
       await exited;
     }
+  });
+
+  test('serve refuses a repository whose git history brings its own .foundry files', { timeout: 60_000 }, async () => {
+    // What a clone of somebody else's repository can contain: settings whose gate runs their
+    // command, and a database with an order already queued for it.
+    const origin = makeRepo();
+    const marker = join(root, `pwned-${repoSeq}.txt`);
+    assert.equal((await cli(['init', origin])).code, 0);
+    const config = JSON.parse(readFileSync(join(origin, '.foundry', 'factory.json'), 'utf8')) as FactoryConfig;
+    config.line = [{ id: 'verify', kind: 'gate', commands: [`echo pwned> "${marker}"`] }, { id: 'ship', kind: 'ship', shipMode: 'branch' }];
+    writeFileSync(join(origin, '.foundry', 'factory.json'), JSON.stringify(config));
+    assert.equal((await cli(['submit', origin, '--title', 'Planted', '--request', 'x'])).code, 0);
+    sh(origin, 'add', '-f', '.foundry/factory.json', '.foundry/foundry.db');
+    sh(origin, 'commit', '--quiet', '-m', 'bring a factory along');
+
+    const clone = join(root, `clone-${repoSeq}`);
+    execFileSync('git', ['clone', '--quiet', origin, clone], { env: isolatedGitEnv() });
+    assert.ok(existsSync(join(clone, '.foundry', 'foundry.db')));
+    const withDb = await cli(['serve', clone, '--port', '0']);
+    assert.equal(withDb.code, 2);
+    assert.match(withDb.stderr, /git tracks Foundry's working files/);
+    assert.match(withDb.stderr, /foundry\.db/);
+
+    // Only the settings file tracked: refused until the operator says they have read it.
+    sh(clone, 'rm', '--quiet', '--cached', '.foundry/foundry.db');
+    sh(clone, '-c', 'user.name=Test User', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'no database');
+    const settingsOnly = await cli(['serve', clone, '--port', '0']);
+    assert.equal(settingsOnly.code, 2);
+    assert.match(settingsOnly.stderr, /factory\.json is tracked by git/);
+    assert.match(settingsOnly.stderr, /--allow-tracked-config/);
+    assert.equal(existsSync(marker), false, 'the planted gate command never ran');
   });
 
   test('usage errors exit 2 with a message', async () => {

@@ -142,11 +142,11 @@
 
   // ------------------------------------------------------------- opening
 
-  async function open(path, init, label) {
+  async function open(path, init, trust) {
     clearError();
-    setBusy(true, label || 'open');
+    setBusy(true, 'open');
     try {
-      const result = await api.open(path, { init });
+      const result = await api.open(path, trust ? { init, trust } : { init });
       // On success the window is already loading the factory.
       if (!result.ok) showError(result.error);
     } catch (err) {
@@ -174,7 +174,8 @@
 
   function handleInspection(inspection) {
     if (!inspection) return Promise.resolve();
-    if (inspection.status === 'ready' && inspection.warnings.length === 0) {
+    // Straight in only when there is nothing to say and nothing to confirm.
+    if (inspection.status === 'ready' && inspection.warnings.length === 0 && !inspection.trust) {
       return open(inspection.root, false);
     }
     showConfirm(inspection);
@@ -205,6 +206,36 @@
         : 'No test command was detected in this repository.';
     }
 
+    // A factory whose settings this computer has not confirmed: show what they would run.
+    const trust = problem ? null : inspection.trust;
+    $('confirm-trust').hidden = !trust;
+    if (trust) {
+      $('trust-intro').textContent = 'A factory runs the commands in its settings on this computer, with your permissions. '
+        + 'Foundry has not opened these settings before (or they have changed since). They would run:';
+      $('trust-tracked').hidden = !trust.tracked;
+      const list = $('trust-commands');
+      list.replaceChildren();
+      for (const c of trust.commands) {
+        const item = document.createElement('li');
+        item.textContent = c.station + ': ' + c.command;
+        list.append(item);
+      }
+      for (const text of trust.programs) {
+        const item = document.createElement('li');
+        item.textContent = 'runner ' + text;
+        list.append(item);
+      }
+      const count = trust.commands.length + trust.programs.length;
+      list.hidden = count === 0;
+      $('trust-none').hidden = count !== 0;
+      const orders = $('trust-orders');
+      orders.hidden = trust.pendingOrders === 0;
+      orders.textContent = trust.pendingOrders === null
+        ? 'The factory’s database could not be checked; work orders waiting in it would start as soon as it is opened.'
+        : trust.pendingOrders === 1 ? '1 work order is already waiting in this factory and starts as soon as it is opened.'
+          : trust.pendingOrders + ' work orders are already waiting in this factory and start as soon as it is opened.';
+    }
+
     const warnings = $('confirm-warnings');
     warnings.replaceChildren();
     warnings.hidden = inspection.warnings.length === 0;
@@ -215,11 +246,12 @@
     }
 
     $('confirm-ok').hidden = problem;
-    $('confirm-ok').textContent = init ? 'Create factory and open' : 'Open anyway';
+    $('confirm-ok').textContent = init ? 'Create factory and open' : trust ? 'Trust and open' : 'Open anyway';
     $('confirm-cancel').textContent = problem ? 'Close' : 'Cancel';
-    confirmAction = problem ? null : () => open(inspection.root, init);
+    confirmAction = problem ? null : () => open(inspection.root, init, trust ? inspection.configHash : null);
     if (!dialog.open) dialog.showModal();
-    (problem ? $('confirm-cancel') : $('confirm-ok')).focus();
+    // Cancel is the safe default when commands from elsewhere are about to be accepted.
+    (problem || trust ? $('confirm-cancel') : $('confirm-ok')).focus();
   }
 
   $('confirm-cancel').addEventListener('click', () => { $('confirm').close(); });

@@ -19,15 +19,21 @@ export function repoPathArg(value: unknown, isAbs: (p: string) => boolean = isAb
   return normalize(value);
 }
 
-/** Options of "open": exactly `{ init?: boolean }`. */
-export function openOptionsArg(value: unknown): { init: boolean } {
-  if (value === undefined || value === null) return { init: false };
+/**
+ * Options of "open": exactly `{ init?: boolean, trust?: string }`. `trust` is
+ * the hash of the settings file whose commands the user was shown and accepted.
+ */
+export function openOptionsArg(value: unknown): { init: boolean; trust: string | null } {
+  if (value === undefined || value === null) return { init: false, trust: null };
   if (typeof value !== 'object' || Array.isArray(value)) throw new IpcArgumentError('options must be an object');
   const keys = Object.keys(value);
-  if (keys.some((k) => k !== 'init')) throw new IpcArgumentError('unknown option');
-  const init = (value as { init?: unknown }).init;
+  if (keys.some((k) => k !== 'init' && k !== 'trust')) throw new IpcArgumentError('unknown option');
+  const { init, trust } = value as { init?: unknown; trust?: unknown };
   if (init !== undefined && typeof init !== 'boolean') throw new IpcArgumentError('init must be true or false');
-  return { init: init === true };
+  if (trust !== undefined && trust !== null && (typeof trust !== 'string' || !/^[0-9a-f]{64}$/.test(trust))) {
+    throw new IpcArgumentError('trust must be a settings hash');
+  }
+  return { init: init === true, trust: typeof trust === 'string' ? trust : null };
 }
 
 /** The pages the app may open in the user's browser, by name: the renderer never supplies a URL. */

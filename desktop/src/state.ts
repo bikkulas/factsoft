@@ -9,7 +9,11 @@ export interface Recent { path: string; name: string; openedAt: number }
 export interface WindowState { x?: number; y?: number; width: number; height: number; maximized: boolean }
 export interface Rect { x: number; y: number; width: number; height: number }
 
+/** A factory settings file (by content hash) the user agreed to run, for one repository. */
+export interface Trusted { path: string; hash: string }
+
 export const MAX_RECENTS = 10;
+export const MAX_TRUSTED = 200;
 export const DEFAULT_WINDOW: WindowState = { width: 1280, height: 820, maximized: false };
 const MIN_WIDTH = 640;
 const MIN_HEIGHT = 480;
@@ -54,6 +58,31 @@ export function withoutRecent(list: Recent[], path: string, same: (a: string, b:
 
 export function saveRecents(file: string, list: Recent[]): void {
   writeJson(file, list.slice(0, MAX_RECENTS));
+}
+
+function isTrustedEntry(v: unknown): v is Trusted {
+  if (typeof v !== 'object' || v === null) return false;
+  const t = v as Record<string, unknown>;
+  return typeof t.path === 'string' && t.path.length > 0 && typeof t.hash === 'string' && /^[0-9a-f]{64}$/.test(t.hash);
+}
+
+export function loadTrusted(file: string): Trusted[] {
+  const data = readJson(file);
+  return Array.isArray(data) ? data.filter(isTrustedEntry).slice(0, MAX_TRUSTED) : [];
+}
+
+/** True when exactly this settings file was confirmed for this repository (`same` compares two paths). */
+export function isTrusted(list: Trusted[], path: string, hash: string, same: (a: string, b: string) => boolean): boolean {
+  return list.some((t) => t.hash === hash && same(t.path, path));
+}
+
+/** Records `entry`, replacing what was confirmed for the same repository before. */
+export function withTrusted(list: Trusted[], entry: Trusted, same: (a: string, b: string) => boolean): Trusted[] {
+  return [entry, ...list.filter((t) => !same(t.path, entry.path))].slice(0, MAX_TRUSTED);
+}
+
+export function saveTrusted(file: string, list: Trusted[]): void {
+  writeJson(file, list.slice(0, MAX_TRUSTED));
 }
 
 /**

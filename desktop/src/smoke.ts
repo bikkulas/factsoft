@@ -6,16 +6,25 @@
 // every step passed.
 
 import type { BrowserWindow } from 'electron';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { get as httpGet } from 'node:http';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { configPath, dbPath } from '../../src/config.ts';
 import { DEMO_ORDERS } from '../../src/demo.ts';
+import { gitSync } from '../../src/git.ts';
+import { canonicalPath, removePath } from '../../src/platform.ts';
+import { Store } from '../../src/store.ts';
 import type { RunningFactory } from './factories.ts';
 import { checkPrereqs } from './prereqs.ts';
+import { saveRecents } from './state.ts';
 
 export interface SmokeContext {
   window: BrowserWindow;
   log: (message: string) => void;
   resultFile: string;
+  /** The app's list of recent factories (the self-test puts a repository of its own on it). */
+  recentsFile: string;
   currentFactory: () => RunningFactory | null;
 }
 
@@ -93,6 +102,7 @@ export async function runSmoke(ctx: SmokeContext): Promise<number> {
     })).sort((a, b) => a.id.localeCompare(b.id));
   };
 
+  let foreign: string | null = null;
   try {
     mkdirSync(outDir, { recursive: true });
     // Short, fixed agent delays unless the caller asked for something else.
@@ -162,7 +172,17 @@ export async function runSmoke(ctx: SmokeContext): Promise<number> {
     step(`dashboard shows "${String(dashboard.name)}" with ${String(dashboard.shipped)} shipped`);
     await screenshot('smoke-dashboard.png');
 
-    // 7. Back to the launcher: the factory stops and the sample repository is removed.
+    // 7. The dashboard got its data with the window's cookie; a request without this launch's
+    //    secret (any other program or user on this computer) gets nothing.
+    const outside = await new Promise<number>((done, fail) => {
+      httpGet(`${factory.origin}/api/orders`, (res) => { res.resume(); done(res.statusCode ?? 0); }).on('error', fail);
+    });
+    if (outside !== 401) throw new Error(`the API answered a request without the launch secret with ${outside}, expected 401`);
+    const cookieSeen = await page<boolean>(`document.cookie.includes('foundry_token')`);
+    if (cookieSeen) throw new Error('the page can read the launch secret (the cookie is not HttpOnly)');
+    step('the API refuses requests without the launch secret (401); the page cannot read the secret');
+
+    // 8. Back to the launcher: the factory stops and the sample repository is removed.
     await page(`document.getElementById('desktop-back-btn').click()`);
     await until('the factory to stop', PAGE_TIMEOUT_MS, () => ctx.currentFactory() === null);
     await until('the launcher page', PAGE_TIMEOUT_MS, () =>
@@ -170,11 +190,80 @@ export async function runSmoke(ctx: SmokeContext): Promise<number> {
     if (existsSync(factory.repo)) throw new Error(`the demo repository was not removed: ${factory.repo}`);
     step('back on the launcher; the engine stopped and the sample repository was removed');
 
+    // 9. A repository that brings its own factory settings (a clone, a copied folder): opening
+    //    it shows the commands it would run and waits; nothing starts until the user agrees.
+    //    Agreed once, the same settings open without asking again.
+    foreign = canonicalPath(mkdtempSync(join(tmpdir(), 'foundry-smoke-repo-')));
+    const marker = join(foreign, 'gate-ran.txt');
+    const gate = 'echo ran> gate-ran.txt';
+    for (const args of [
+      ['init', '--quiet', '--initial-branch=main'],
+      ['-c', 'user.name=Smoke', '-c', 'user.email=smoke@localhost', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '--allow-empty', '-m', 'first'],
+    ]) gitSync(foreign, args);
+    mkdirSync(join(foreign, '.foundry'));
+    writeFileSync(configPath(foreign), JSON.stringify({
+      name: 'smoke-foreign', baseBranch: 'main', runner: 'mock', runners: { mock: { type: 'mock' } },
+      line: [{ id: 'verify', kind: 'gate', title: 'Verify', commands: [gate] }, { id: 'ship', kind: 'ship' }],
+    }));
+    const waiting = new Store(dbPath(foreign));
+    waiting.createOrder('Waiting order', 'was queued before this app ever saw the repository', 'verify');
+    waiting.close();
+    saveRecents(ctx.recentsFile, [{ path: foreign, name: 'smoke-foreign', openedAt: Date.now() }]);
+    win.webContents.send('launcher:refresh');
+    await until('the repository in the recent list', PAGE_TIMEOUT_MS, () =>
+      page<boolean>(`document.querySelector('.recent-open') !== null && !document.querySelector('.recent-open').disabled`));
+    await page(`document.querySelector('.recent-open').click()`);
+    const asked = await until('the confirmation dialog', PAGE_TIMEOUT_MS, async () => {
+      const seen = await page<{ open: boolean; trust: boolean; commands: string; orders: string; ok: string }>(`({
+        open: document.getElementById('confirm').open,
+        trust: !document.getElementById('confirm-trust').hidden,
+        commands: document.getElementById('trust-commands').textContent,
+        orders: document.getElementById('trust-orders').hidden ? '' : document.getElementById('trust-orders').textContent,
+        ok: document.getElementById('confirm-ok').textContent,
+      })`);
+      return seen.open ? seen : null;
+    });
+    if (!asked.trust || !asked.commands.includes(gate)) throw new Error(`the confirmation does not show the gate command: ${JSON.stringify(asked)}`);
+    if (!/^1 work order is already waiting/.test(asked.orders)) throw new Error(`the confirmation does not mention the waiting order: ${JSON.stringify(asked)}`);
+    if (ctx.currentFactory() !== null) throw new Error('the factory was opened before its commands were confirmed');
+    // Going around the dialog does not work either: the main process wants the confirmation itself.
+    const direct = await page<{ ok: boolean; error?: string }>(`window.foundryDesktop.open(${JSON.stringify(foreign)}, { init: false })`);
+    if (direct.ok || ctx.currentFactory() !== null) throw new Error('the main process opened unconfirmed factory settings');
+    await sleep(500);
+    if (existsSync(marker)) throw new Error('a gate command of unconfirmed factory settings ran');
+    step(`unconfirmed factory settings are not opened: the dialog lists "${gate}" and the waiting order; a direct open is refused`);
+    await screenshot('smoke-trust.png');
+
+    await page(`document.getElementById('confirm-ok').click()`);
+    const opened = await until('the confirmed factory to open', PAGE_TIMEOUT_MS, () => ctx.currentFactory());
+    if (opened.kind !== 'repo' || opened.name !== 'smoke-foreign') throw new Error(`expected the confirmed repository, got "${opened.name}"`);
+    const ran = await until('the waiting order to finish', PAGE_TIMEOUT_MS, () =>
+      opened.orders().find((o) => o.status === 'shipped' || o.status === 'failed' || o.status === 'cancelled'));
+    if (ran.status !== 'shipped') throw new Error(`the waiting order ended ${ran.status}: ${(ran.error ?? '').split('\n')[0].slice(0, 300)}`);
+    const backButton = `document.getElementById('desktop-back-btn')`;
+    await until('the dashboard of the confirmed factory', PAGE_TIMEOUT_MS, () => page<boolean>(`${backButton} !== null`));
+    await page(`${backButton}.click()`);
+    await until('the factory to stop', PAGE_TIMEOUT_MS, () => ctx.currentFactory() === null);
+    await until('the launcher page', PAGE_TIMEOUT_MS, () =>
+      page<boolean>(`location.protocol === 'file:' && document.body.dataset.ready === 'true' && document.querySelector('.recent-open') !== null`));
+    await page(`document.querySelector('.recent-open').click()`);
+    const reopened = await until('the factory to open again without a question', PAGE_TIMEOUT_MS, () => ctx.currentFactory());
+    if (reopened.name !== 'smoke-foreign') throw new Error(`expected the confirmed repository again, got "${reopened.name}"`);
+    await until('its dashboard', PAGE_TIMEOUT_MS, () => page<boolean>(`location.protocol === 'http:' && ${backButton} !== null`));
+    await page(`${backButton}.click()`);
+    await until('the factory to stop', PAGE_TIMEOUT_MS, () => ctx.currentFactory() === null);
+    await until('the launcher page', PAGE_TIMEOUT_MS, () =>
+      page<boolean>(`location.protocol === 'file:' && document.body.dataset.ready === 'true'`));
+    step('confirmed once, the factory opens (its waiting order ran) and opens again without asking');
+
     result.ok = true;
   } catch (err) {
     result.error = err instanceof Error ? err.message : String(err);
     log(`smoke: FAILED: ${result.error}`);
     await screenshot('smoke-failure.png');
+  }
+  if (foreign) {
+    try { removePath(foreign); } catch { /* the temp directory is cleaned by the system */ }
   }
   result.durationMs = Date.now() - started;
   try {

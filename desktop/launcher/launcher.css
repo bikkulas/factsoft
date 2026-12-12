@@ -177,6 +177,8 @@ dialog::backdrop { background: var(--backdrop); }
 .facts { display: grid; gap: 6px; margin-top: 10px; padding: 10px 12px; border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--border); }
 .facts > div { display: grid; grid-template-columns: 96px 1fr; gap: 10px; }
 .facts dt { color: var(--muted); }
+.commands { display: grid; gap: 4px; margin: 8px 0; padding: 8px 10px; max-height: 180px; overflow: auto; border: 1px solid var(--warn); border-radius: var(--radius); font-size: 12px; }
+.commands li { overflow-wrap: anywhere; white-space: pre-wrap; }
 .warnings { display: grid; gap: 8px; }
 .warnings li { padding: 8px 10px; border-radius: var(--radius); background: var(--warn-soft); border: 1px solid var(--warn); font-size: 13px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }

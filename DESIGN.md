@@ -37,7 +37,7 @@ platform-specific is decided in `src/platform.ts`; other modules call it
 | `src/config.ts` | `defaultConfig(repo)`, `loadConfig(dir)`, `validateConfig(obj)`; config lives at `<repo>/.foundry/factory.json` |
 | `src/store.ts` | `Store` class over SQLite at `<repo>/.foundry/foundry.db` |
 | `src/git.ts` | worktree create/remove, diff, commit, merge helpers (execFile, never shell) |
-| `src/platform.ts` | The Windows/POSIX seam: shell for command lines, program lookup (PATH x PATHEXT) and batch-file spawning, process-tree kill, pid liveness, path comparison, retried removal/rename, git long-path environment |
+| `src/platform.ts` | The Windows/POSIX seam: shell for command lines, program lookup (PATH x PATHEXT, the absolute path of git), no program lookup in the current directory, UNC detection, batch-file spawning, process-tree kill, pid liveness, path comparison, retried removal/rename, git long-path environment |
 | `src/runners.ts` | `createRunner(cfg, factoryDir)`: claude-code, command, mock; `runProcess` / `runShell` |
 | `src/engine.ts` | `Engine`: scheduler + station execution + rework + resume |
 | `src/server.ts` | `createServer(engine, opts)`: REST + SSE + static `web/` |
@@ -62,6 +62,7 @@ class Store {
   claimOrder(id: string): WorkOrder | null   // queued -> running, compare-and-set
   claimEngine(owner: {pid, token}, isLive: (holder) => boolean): {ok: true} | {ok: false; holder}
   heartbeatEngine(token: string): boolean; releaseEngine(token: string): void; engineLock(): EngineLock | null
+  holdProcessLock(): 'held' | 'busy' | 'none'; hasProcessLock(): boolean; releaseProcessLock(): void
   startRun(orderId: string, station: string): StationRun   // computes attempt
   finishRun(runId: number, r: {outcome: RunOutcome; summary: string; output: string; costUsd: number}): StationRun
   listRuns(orderId: string): StationRun[]                  // oldest first
@@ -75,6 +76,16 @@ class Store {
 
 Order ids are `wo-0001`, `wo-0002`, … (monotonic, from a counter table).
 Timestamps are `Date.now()` ms.
+
+**Who owns the database.** `holdProcessLock` takes an exclusive SQLite lock on
+`<db>.lock` (a connection of its own with an open `BEGIN EXCLUSIVE`), which
+the operating system releases when the process ends, however it ends. That
+lock decides whether another engine is alive: `Engine.start()` refuses when it
+is `busy`, and takes over whatever row is in `engine_lock` when it gets the
+lock itself. The `engine_lock` row (pid, token, heartbeat) names the holder in
+the error message, tells two engines in one process apart, and is the only
+rule for an in-memory store, which has no lock file (pid alive and heartbeat
+younger than 10 minutes). `close()` releases the lock.
 
 ## Engine API (`src/engine.ts`)
 
@@ -207,6 +218,24 @@ thing on `windows-latest`.
   relative PATH entries are never searched: runs start in a workspace an
   agent may have written to. Environment names are matched case-insensitively
   on Windows (`Path`).
+- **Nothing is started from the workspace by name.** Windows itself looks in
+  the child's directory first for a bare program name: libuv when Node
+  spawns, cmd.exe for every command. So (1) `gitProgram()` resolves git once
+  per PATH value and `git()` / `gitSync()` spawn that absolute path (git
+  missing is a `GitError`, never a fallback to the bare name); (2)
+  `childEnv(env)` adds `NoDefaultCurrentDirectoryInExePath=1`, the switch
+  Windows offers for this, to the environment of every git call and of every
+  `runProcess` child (gates, command runner, claude and its batch shim); (3)
+  `platform.ts` sets the same variable in `process.env` when it loads, which
+  is what libuv's own lookup consults. Operators therefore name a script in
+  the repository with its directory (`.\build.cmd`), as on POSIX. Only
+  `git.ts`, `runners.ts`, `platform.ts` and the desktop's `prereqs.ts` start
+  child processes, always with `windowsHide: true` (a test checks both).
+- **UNC paths** — cmd.exe cannot use `\\server\share\…` as its directory and
+  runs the command in `%SystemRoot%` instead. `shellCwdProblem(cwd)` says so in
+  words; `runShell` and the claude runner (when claude is a batch shim) reject
+  with it, and the entry points (`foundry` commands, the desktop's
+  `inspectRepo`) refuse such a repository up front, advising a mapped drive.
 - **Starting a program** — `commandSpawn(file, args)`: direct spawn (argument
   array, no shell) except for Windows `.cmd`/`.bat`, which CreateProcess
   cannot run and Node refuses without a shell (CVE-2024-27980). Those run as
@@ -224,10 +253,11 @@ thing on `windows-latest`.
   `taskkill /pid N /T /F` at once — there is no signal a console program
   could handle — and a child that has already exited is never targeted (pid
   reuse).
-- **Engine lock** — `pidAlive(pid)` is `process.kill(pid, 0)`: on Windows
-  libuv opens the process and checks that it has not exited, so the answer
-  means the same as on POSIX (ESRCH → dead, EPERM → alive). Pids are recycled
-  faster on Windows; the 10-minute heartbeat staleness rule covers a recycled pid.
+- **Engine lock** — an operating-system file lock (see Store API), because a
+  pid proves nothing on Windows: pids are recycled quickly, a forced kill, an
+  installer upgrade or a logoff runs no handler, and `pidAlive(pid)`
+  (`process.kill(pid, 0)`: ESRCH → dead, EPERM → alive) is true for whatever
+  process has the number now. `pidAlive` remains the rule for in-memory stores.
 - **Paths** — `canonicalPath` / `samePath` (`realpath.native`: symlinks, 8.3
   short names, letter case; compared case-insensitively on Windows) wherever a
   path from git (`C:/Users/…`) is compared with one from Node. Paths handed to
@@ -260,6 +290,12 @@ route is async and capped (2 MB). SSE: replay is paged with backpressure and
 limited to the newest 5000 events; a subscriber whose unsent backlog exceeds
 1 MB is dropped; at most 64 concurrent streams (503 beyond).
 
+`ServerOptions.token` (at least 16 characters): when set, every `/api/*`
+request must carry it as the cookie `foundry_token` or the header
+`X-Foundry-Token` (compared in constant time), else 401; static files need
+none. It is checked after the Host/Origin rules and does not replace them.
+The CLI sets no token; the desktop app always does.
+
 | Method | Path | Body / result |
 |---|---|---|
 | GET | `/api/factory` | `{config, metrics}` |
@@ -274,7 +310,7 @@ limited to the newest 5000 events; a subscriber whose unsent backlog exceeds
 | GET | `/api/stream` | SSE; each message `data: <FactoryEvent JSON>`; honours `Last-Event-ID` |
 | GET | `/*` | static files from `web/` (no path traversal; also refuses the names Windows aliases to other files: `:` streams and drives, trailing dots/spaces, device names, 8.3 short names) |
 
-`createServer(engine, {port, host}) → {listen(): Promise<{port}>, close(): Promise<void>}`.
+`createServer(engine, {port, host, webDir, token}) → {listen(): Promise<{port}>, close(): Promise<void>}`.
 
 ## Dashboard (`web/`)
 
@@ -300,7 +336,7 @@ All dynamic text inserted with `textContent` (order text is untrusted).
 
 ```
 foundry init [repo]            write .foundry/factory.json (auto-detect verify commands)
-foundry serve [repo] [--port 4317] [--host 127.0.0.1]
+foundry serve [repo] [--port 4317] [--host 127.0.0.1] [--allow-tracked-config]
 foundry submit [repo] --title T --request R | --file path   (talks to store directly; a running server picks it up by polling the store every 2 s)
 foundry status [repo]          table of orders + metrics
 foundry demo [--port 4317] [--keep]   temp sample repo + mock runner, submits 3 orders, serves dashboard
@@ -310,6 +346,16 @@ The engine therefore polls the store for new `queued` orders every 2 s in
 addition to in-process `submit()`. `repo` resolves to the git top level, so
 commands work from any subdirectory. Only one engine may own a store: a second
 `foundry serve` on the same repository exits with an error.
+
+`serve` asks git what it tracks under `.foundry/` (`trackedFoundryFiles`).
+Foundry never commits that directory, so a tracked file was written by
+whoever made the commit: anything other than `factory.json` (a database with
+queued orders) is refused; a tracked `factory.json` is refused unless
+`--allow-tracked-config` is given. A repository on a UNC path is refused.
+
+The config file may start with a UTF-8 byte order mark (`parseJson`; also
+`package.json` in `detectVerifyCommands`). `loadConfig` asks git for the
+checked-out branch only when the file names no `baseBranch`.
 
 Stopping `serve` / `demo`: SIGINT or SIGTERM; on Windows SIGINT (Ctrl+C),
 SIGBREAK and SIGHUP (console closed) — there is no SIGTERM, and a process
@@ -349,9 +395,9 @@ with the browser mode and is not changed for the app.
 | File | Responsibility |
 |---|---|
 | `src/main.ts` | Main process: window, menu, IPC, factory lifecycle |
-| `src/factories.ts` | `inspectRepo`, `initRepo`, `openFactory`, `startDemo` on the core (no Electron) |
+| `src/factories.ts` | `inspectRepo` (incl. what has to be confirmed), `initRepo`, `openFactory`, `startDemo` on the core (no Electron) |
 | `src/prereqs.ts` | Looks for git and claude; on Windows also in their installers' directories |
-| `src/state.ts` | Recent factories and window bounds as JSON files in `userData` |
+| `src/state.ts` | Recent factories, trusted factories and window bounds as JSON files in `userData` |
 | `src/validate.ts` | Checks for every IPC argument and for navigation targets (pure) |
 | `src/preload.ts` | The bridge: launcher API, or the dashboard's "All factories" button |
 | `src/smoke.ts` | `FOUNDRY_SMOKE=1` self-test |
@@ -362,12 +408,19 @@ with the browser mode and is not changed for the app.
 | `electron-builder.yml` | NSIS installer, x64, per user, unsigned |
 
 - **Process model.** The engine and the HTTP server run in the main process:
-  `createServer(engine, {host: '127.0.0.1', port: 0, webDir})`, and the window
-  loads `http://127.0.0.1:<port>/`. One factory at a time; opening another, going back
+  `createServer(engine, {host: '127.0.0.1', port: 0, webDir, token})`, and the window
+  loads `http://127.0.0.1:<port>/`. `token` is 32 random bytes per opened
+  factory; before the page loads, the main process sets it on the session as
+  an HttpOnly, SameSite=Strict cookie for that origin (removed when the
+  factory stops). Loopback is shared by every process and logged-on user of
+  the machine, and the window is the only legitimate client. One factory at a time; opening another, going back
   to the launcher and quitting all go through the same stop: `server.close()`,
   `engine.stop()`, `store.close()` (bounded at 15 s), and for the demo the
   removal of its temp repository. If orders are `running` or `queued` the user
-  is asked first; they resume through the engine's normal recovery.
+  is asked first; they resume through the engine's normal recovery. Windows
+  ending the session (`session-end`: logoff, shutdown) emits no quit events;
+  the handler starts the same stop so running process trees are killed, and
+  the engine's operating-system lock goes with the process either way.
 - **Build.** The packaged app contains plain JavaScript only: `src/*.ts` is
   bundled by esbuild, not type-stripped at run time. The main bundle is an ES
   module (the core uses `import.meta` and loads mock scripts with `import()`).
@@ -388,6 +441,22 @@ with the browser mode and is not changed for the app.
   what the page was shown, and `launcher:open-link` takes a name from a fixed
   table, never a URL. The dashboard page gets no API: the preload script only
   adds the "All factories" button to its header.
+- **Trust.** A factory's settings are commands that run as the user, and a
+  cloned or copied repository can bring its own. `inspectRepo` therefore
+  (1) refuses a repository in which git tracks anything under `.foundry/`
+  other than `factory.json`; (2) for a `ready` repository returns
+  `configHash` (SHA-256 of the settings text) and, unless the caller's
+  `trusted(root, hash)` says this exact file was confirmed before, a
+  `trust` request: the gate commands, runner command lines and mock scripts,
+  whether the file is tracked by git, and how many orders are already queued
+  in the database (read-only query). The launcher shows that in the
+  confirmation dialog ("Trust and open", Cancel focused). `launcher:open`
+  opens only when its `trust` option equals the hash of what is on disk at
+  that moment, `openFactory(root, webDir, approvedHash)` parses the very
+  text it hashed, and the approval is then stored in
+  `trusted-factories.json` (one hash per repository; a changed file asks
+  again). Settings the app writes itself (`initRepo`, after the init plan
+  was confirmed) are recorded the same way. The demo is the app's own.
 - **Launcher.** Try the demo (disabled, with the reason, when git is
   missing); Open a repository (native folder picker, then `inspectRepo`:
   `ready`, `needs-init` with the plan that `initRepo` would carry out, or
@@ -396,7 +465,7 @@ with the browser mode and is not changed for the app.
   Claude Code's `%USERPROFILE%\.local\bin`) is looked up in its installer's
   directory, which is then appended to the process PATH.
 - **State.** `userData` (`%APPDATA%\Foundry`): `recent-factories.json`,
-  `window-state.json` (a saved position is used only while it is on a
+  `trusted-factories.json`, `window-state.json` (a saved position is used only while it is on a
   connected display), `main.log`. `FOUNDRY_DESKTOP_USER_DATA` moves it (tests).
   Single instance: a second start focuses the running window.
 - **Menu.** File: Open Repository…, Close Factory, Quit. View: Reload, Toggle
@@ -404,7 +473,12 @@ with the browser mode and is not changed for the app.
   `<factory name> — Foundry`.
 - **Self-test.** With `FOUNDRY_SMOKE=1` the app clicks its own "Try the demo"
   button, waits for the three demo orders to ship (two of them after rework),
-  checks what the dashboard shows, goes back to the launcher, writes
+  checks what the dashboard shows and that a request without the launch
+  secret gets 401, goes back to the launcher, then opens a repository of its
+  own making that carries foreign factory settings and a queued order (the
+  confirmation dialog must list the gate command, a direct `open` must be
+  refused, nothing may run before "Trust and open", and a second open must
+  not ask again), writes
   `FOUNDRY_SMOKE_RESULT` (JSON: `ok`, `error`, steps, orders, versions) and
   screenshots, and exits 0 or 1. A packaged Windows app has no console, hence
   the file. `scripts/smoke.mjs` runs it against the development build or any
@@ -436,8 +510,9 @@ on).
 
 `desktop.test.ts` covers the desktop app's Electron-free modules: IPC
 argument and navigation checks, remembered state, the Windows install
-directory lookup, `inspectRepo` / `initRepo`, `openFactory` (serves, refuses a
-second engine, stops cleanly) and `startDemo` (three orders ship, the sample
+directory lookup, `inspectRepo` / `initRepo`, `openFactory` (serves, wants the
+launch secret, refuses a second engine, stops cleanly), the trust rules against
+a clone that brings its own settings and database, and `startDemo` (three orders ship, the sample
 repository is removed). The Electron parts are covered by the app's self-test.
 
 The suite is platform-neutral: commands are built from `process.execPath`
@@ -445,7 +520,13 @@ The suite is platform-neutral: commands are built from `process.execPath`
 programs are installed as an sh launcher on POSIX and a `.cmd` shim on
 Windows (`installProgram`), temp directories are canonical and removed with
 retries after their stores are closed. One test is POSIX-only (a child that
-ignores SIGTERM) and skipped on Windows with that reason.
+ignores SIGTERM) and skipped on Windows with that reason. Four are
+Windows-only and skipped elsewhere: a `git.exe` planted in a repository is
+not what git calls run (with a control showing an unprotected spawn does run
+it), cmd.exe does not run a batch file planted in the workspace by bare
+name, a command line in a UNC directory is refused, and `inspectRepo`
+refuses a UNC repository. The engine-lock tests start and kill a second
+process.
 
 `npm test` and `npm run typecheck` must both pass, on Linux and on Windows.
 CI (`.github/workflows/ci.yml`): push and pull_request, `ubuntu-latest` +

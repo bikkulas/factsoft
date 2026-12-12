@@ -9,8 +9,8 @@ import {
 } from './config.ts';
 import { DEMO_ORDERS, createDemoRepo } from './demo.ts';
 import { Engine } from './engine.ts';
-import { addExclude, branchExists, repoRoot } from './git.ts';
-import { canonicalPath, isWindows, removePath, resolveCommand, samePath } from './platform.ts';
+import { addExclude, branchExists, repoRoot, trackedFoundryFiles } from './git.ts';
+import { canonicalPath, isWindows, removePath, resolveCommand, samePath, shellCwdProblem } from './platform.ts';
 import { DEFAULT_HOST, DEFAULT_PORT, createServer } from './server.ts';
 import { Store } from './store.ts';
 import type { FactoryConfig, FactoryEvent, Metrics, WorkOrder } from './types.ts';
@@ -19,7 +19,7 @@ const USAGE = `foundry — a software factory: work orders in, verified and revi
 
 Usage:
   foundry init [repo] [--force]          write .foundry/factory.json (auto-detects verify commands)
-  foundry serve [repo] [--port ${DEFAULT_PORT}] [--host ${DEFAULT_HOST}]
+  foundry serve [repo] [--port ${DEFAULT_PORT}] [--host ${DEFAULT_HOST}] [--allow-tracked-config]
                                          run the factory and its dashboard
   foundry submit [repo] --title T (--request R | --file path)
                                          queue a work order (a running server picks it up)
@@ -100,6 +100,9 @@ function urlFor(host: string, port: number): string {
  */
 async function requireRepo(dir: string): Promise<string> {
   if (!existsSync(dir)) throw new UsageError(`no such directory: ${dir}`);
+  // Windows: gates and the Claude Code shim run through cmd.exe, which cannot work in a network path.
+  const unc = shellCwdProblem(resolve(dir));
+  if (unc) throw new UsageError(unc);
   requireGit();
   const root = await repoRoot(dir);
   if (root === null) throw new UsageError(`${dir} is not a git repository (run "git init" and make a first commit)`);
@@ -266,10 +269,23 @@ function untilSignal(): Promise<string> {
 }
 
 async function cmdServe(argv: string[]): Promise<number> {
-  const p = parseArgs(argv, ['port', 'host'], []);
+  const p = parseArgs(argv, ['port', 'host'], ['allow-tracked-config']);
   const host = str(p.flags, 'host');
   const port = portArg(p);
   const repo = await requireRepo(repoArg(p));
+  // Foundry never commits .foundry/. What git tracks there came with a clone or a pull: settings
+  // (commands that run as you) and possibly a database of waiting orders that somebody else wrote.
+  const tracked = await trackedFoundryFiles(repo);
+  const foreign = tracked.filter((f) => f !== '.foundry/factory.json');
+  if (foreign.length) {
+    throw new UsageError(`git tracks Foundry's working files in this repository (${foreign.slice(0, 3).join(', ')}): they were not ` +
+      'created here and may hold work orders that run commands. Remove them from git ("git rm -r --cached .foundry", commit) ' +
+      'and delete the .foundry directory, then run "foundry init".');
+  }
+  if (tracked.length && p.flags.get('allow-tracked-config') !== true) {
+    throw new UsageError('.foundry/factory.json is tracked by git in this repository, so it may have been written by someone else; ' +
+      'its gate commands and runners run as you. Read it, then start with --allow-tracked-config if you trust it.');
+  }
   const config = loadConfig(repo);
   if (!(await branchExists(repo, config.baseBranch))) {
     throw new UsageError(`base branch "${config.baseBranch}" does not exist in ${repo}`);
