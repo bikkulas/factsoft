@@ -23,7 +23,7 @@ function base(): FactoryConfig { return defaultConfig('/srv/repo'); }
 
 test('defaultConfig is the documented default line and validates', () => {
   const c = defaultConfig('/srv/some-repo');
-  assert.equal(c.repo, '/srv/some-repo');
+  assert.equal(c.repo, resolve('/srv/some-repo'));   // absolute for the platform: D:\srv\some-repo on Windows
   assert.equal(c.name, 'some-repo');
   assert.equal(c.concurrency, 2);
   assert.equal(c.maxRework, 3);
