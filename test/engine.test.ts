@@ -800,9 +800,24 @@ describe('concurrency', () => {
   test('never works more orders than config.concurrency, oldest first', async () => {
     let live = 0;
     let maxLive = 0;
+    // The first agent call stays live until a second one has started (or 10 s
+    // pass), so the overlap does not depend on how fast this machine creates
+    // the second order's worktree: Windows runners can take longer than any
+    // fixed short delay.
+    let overlapped = false;   // a second call has started, or the first one is waiting for it
+    let secondStarted: () => void = () => {};
     const runner = scripted(async (req) => {
       live++;
       maxLive = Math.max(maxLive, live);
+      if (live >= 2) {
+        overlapped = true;
+        secondStarted();
+      } else if (!overlapped) {
+        overlapped = true;   // only the first call waits; without a second one the assertion below fails
+        let timer: NodeJS.Timeout | undefined;
+        await new Promise<void>((r) => { secondStarted = r; timer = setTimeout(r, 10_000); });
+        clearTimeout(timer);
+      }
       await new Promise((r) => setTimeout(r, 30));
       live--;
       if (req.meta.kind === 'review') return 'VERDICT: PASS';
