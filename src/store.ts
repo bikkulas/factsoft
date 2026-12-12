@@ -174,10 +174,13 @@ function toEvent(r: Row): FactoryEvent {
 export class Store {
   private db: DatabaseSync;
   private closed = false;
+  private lockFile: string | null;
+  private processLock: DatabaseSync | null = null;
 
   /** Opens (and creates, with its parent directory) the database; ':memory:' is allowed. */
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
+    this.lockFile = dbPath === ':memory:' ? null : `${dbPath}.lock`;
     this.db = new DatabaseSync(dbPath);
     try {
       // busy_timeout first: switching to WAL and creating the schema can
@@ -324,6 +327,46 @@ export class Store {
       ).run(owner.pid, owner.token, now, now);
       return { ok: true as const };
     });
+  }
+
+  /**
+   * Takes the operating-system lock that says "a live process runs an engine
+   * on this database": an exclusive SQLite lock on `<db>.lock`, held on a
+   * connection of its own until releaseProcessLock() or close(). Unlike the
+   * pid in `engine_lock`, the system drops it the moment the process dies
+   * (crash, forced kill, Windows logoff), and it cannot be mistaken for
+   * another process that was given the same pid afterwards.
+   * 'held': this store has it. 'busy': another connection has it, in this
+   * process or another. 'none': no such lock here (in-memory database, or
+   * the lock file cannot be used).
+   */
+  holdProcessLock(): 'held' | 'busy' | 'none' {
+    if (this.processLock) return 'held';
+    if (this.lockFile === null || this.closed) return 'none';
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(this.lockFile, { timeout: 0 });
+      db.exec('BEGIN EXCLUSIVE');
+      this.processLock = db;
+      return 'held';
+    } catch (err) {
+      try { db?.close(); } catch { /* never opened */ }
+      const e = err as { errcode?: number; message?: string };
+      const busy = typeof e.errcode === 'number' ? (e.errcode & 0xff) === 5 : /locked|busy/i.test(e.message ?? '');
+      return busy ? 'busy' : 'none';
+    }
+  }
+
+  /** True while this store holds the operating-system lock. */
+  hasProcessLock(): boolean {
+    return this.processLock !== null;
+  }
+
+  /** Gives the operating-system lock back (no-op when this store does not hold it). */
+  releaseProcessLock(): void {
+    const db = this.processLock;
+    this.processLock = null;
+    try { db?.close(); } catch { /* the process exit releases it anyway */ }
   }
 
   /** Who holds the engine slot, if anyone. */
@@ -485,6 +528,7 @@ export class Store {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.releaseProcessLock();
     this.db.close();
   }
 }

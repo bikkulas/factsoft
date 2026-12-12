@@ -1,8 +1,9 @@
 import { test, describe, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Engine, EngineError, parseVerdict, renderPrompt } from '../src/engine.ts';
 import { Store } from '../src/store.ts';
 import type {
@@ -1144,6 +1145,79 @@ describe('one engine per database', () => {
     assert.equal(store.engineLock()!.pid, process.pid);
     await engine.stop();
     assert.equal(store.engineLock(), null, 'stop() gives the slot back');
+  });
+
+  test('a lock left by a killed process does not block the repository, even when its pid is in use again', async () => {
+    // What a forced kill or a Windows logoff leaves behind: the row of an engine that never released
+    // it, with a fresh heartbeat. Windows hands pids out again quickly, so "a process with that pid
+    // exists" says nothing; here the pid belongs to an unrelated live process.
+    const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+    const gone = new Promise((done) => { other.on('exit', done); });
+    try {
+      const dbFile = join(root, `reused-pid-${++repoSeq}.db`);
+      const store = new Store(dbFile);
+      assert.deepEqual(store.claimEngine({ pid: other.pid!, token: 'ghost' }, () => true), { ok: true });
+      assert.equal(store.engineLock()!.pid, other.pid);
+      const { engine } = rig([BUILD, SHIP], scripted(goodHandler), {}, makeRepo(), store);
+      engine.start();   // must not throw "already running"
+      assert.equal(store.engineLock()!.pid, process.pid);
+      const { id } = engine.submit('After a kill', 'x');
+      await engine.idle();
+      assert.equal(store.getOrder(id)!.status, 'shipped');
+    } finally {
+      other.kill();
+      await gone;
+    }
+  });
+
+  test('an engine in another process holds the repository until that process dies, then it is free at once', { timeout: 60_000 }, async () => {
+    const repo = makeRepo();
+    const dbFile = join(root, `other-process-${repoSeq}.db`);
+    const script = join(root, `holder-${repoSeq}.mjs`);
+    const src = (name: string): string => JSON.stringify(pathToFileURL(join(import.meta.dirname, '..', 'src', name)).href);
+    writeFileSync(script, `
+import { Engine } from ${src('engine.ts')};
+import { Store } from ${src('store.ts')};
+const [db, repo] = process.argv.slice(2);
+const store = new Store(db);
+const engine = new Engine({
+  name: 'holder', repo, baseBranch: 'main', concurrency: 1, maxRework: 1, runner: 'mock',
+  runners: { mock: { type: 'mock' } }, line: [{ id: 'ship', kind: 'ship', shipMode: 'branch' }],
+}, store);
+engine.start();
+process.stdout.write('started\\n');
+setInterval(() => {}, 1000);
+`);
+    const holder = spawn(process.execPath, ['--no-warnings', script, dbFile, repo], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let output = '';
+    holder.stdout.on('data', (c: Buffer) => { output += c.toString(); });
+    holder.stderr.on('data', (c: Buffer) => { output += c.toString(); });
+    const exited = new Promise<void>((done) => { holder.on('exit', () => done()); });
+    const store = new Store(dbFile);
+    try {
+      const deadline = Date.now() + 30_000;
+      while (!output.includes('started')) {
+        assert.ok(holder.exitCode === null && Date.now() < deadline, `the holder did not start: ${output}`);
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const { engine } = rig([BUILD, SHIP], scripted(goodHandler), {}, repo, store);
+      assert.throws(() => engine.start(), (err: unknown) =>
+        err instanceof EngineError && err.code === 'invalid_state' && err.message.includes(`process ${holder.pid}`));
+      assert.equal(store.hasProcessLock(), false, 'a refused start keeps nothing');
+
+      // Killed outright: no handler runs, the row stays behind with a heartbeat that is seconds old.
+      holder.kill('SIGKILL');
+      await exited;
+      assert.equal(store.engineLock()!.pid, holder.pid, 'the dead engine never released its row');
+      engine.start();
+      assert.equal(store.engineLock()!.pid, process.pid);
+      await engine.stop();
+      assert.equal(store.engineLock(), null);
+      assert.equal(store.hasProcessLock(), false, 'stop() gives the operating-system lock back');
+    } finally {
+      if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+      await exited;
+    }
   });
 
   test('an order taken by someone else between scheduling and pickup is left alone', async () => {

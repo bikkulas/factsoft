@@ -363,3 +363,30 @@ test('a database created before base_sha existed is migrated on open', () => {
   s2.close();
   cleanup(dir);
 });
+
+test('holdProcessLock: an operating-system lock next to the database, one holder at a time, gone with close()', () => {
+  const dir = tmpRoot('foundry-store-lock-');
+  try {
+    const file = join(dir, 'foundry.db');
+    const a = new Store(file);
+    const b = new Store(file);
+    assert.equal(a.hasProcessLock(), false);
+    assert.equal(a.holdProcessLock(), 'held');
+    assert.equal(a.holdProcessLock(), 'held', 'asking again keeps it');
+    assert.equal(a.hasProcessLock(), true);
+    assert.equal(b.holdProcessLock(), 'busy');
+    assert.equal(b.hasProcessLock(), false);
+    a.releaseProcessLock();
+    assert.equal(b.holdProcessLock(), 'held');
+    assert.equal(a.holdProcessLock(), 'busy');
+    b.close();   // closing the store lets go of it
+    assert.equal(a.holdProcessLock(), 'held');
+    a.close();
+    assert.equal(a.holdProcessLock(), 'none', 'a closed store holds nothing');
+    const m = new Store(':memory:');
+    assert.equal(m.holdProcessLock(), 'none', 'an in-memory database has no lock file');
+    m.close();
+  } finally {
+    cleanup(dir);
+  }
+});

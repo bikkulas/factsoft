@@ -32,8 +32,8 @@ const FEEDBACK_CAP = 20 * 1024;
 const PROMPT_DIFF_CAP = 60 * 1024;
 const LOG_LINE_CAP = 2000;
 const SUMMARY_CAP = 300;
-// An engine whose process is alive but has not heartbeat for this long is
-// taken to be gone (its pid was reused by something else after a crash).
+// Only for a store without an operating-system lock (in-memory): an engine
+// whose pid is alive but has not heartbeat for this long is taken to be gone.
 const ENGINE_LOCK_STALE_MS = 10 * 60 * 1000;
 const NOTHING_BUILT = 'The previous attempt at this station finished without changing any files in the workspace. Make the required changes to the files.';
 
@@ -120,8 +120,17 @@ function errorMessage(err: unknown): string {
 // is live only if its engine is still running here.
 const liveEngines = new Set<string>();
 
-function lockIsLive(holder: EngineLock): boolean {
+/**
+ * Whether the engine that wrote `holder` into the store is still running.
+ * `osLock` is what Store.holdProcessLock() answered for the engine asking:
+ * with the operating-system lock in hand, a holder from another process is
+ * gone, whatever now runs under its pid. The pid and heartbeat only decide
+ * where there is no such lock.
+ */
+function lockIsLive(holder: EngineLock, osLock: 'held' | 'busy' | 'none'): boolean {
   if (holder.pid === process.pid) return liveEngines.has(holder.token);
+  if (osLock === 'held') return false;
+  if (osLock === 'busy') return true;
   return pidAlive(holder.pid) && Date.now() - holder.heartbeatAt < ENGINE_LOCK_STALE_MS;
 }
 
@@ -157,6 +166,7 @@ export class Engine extends EventEmitter {
   private idleWaiters: Array<() => void> = [];
   private feedbackFrom = new Map<string, string>();
   private lockToken = randomUUID();
+  private ownsProcessLock = false;
 
   constructor(config: FactoryConfig, store: Store, opts: EngineOptions = {}) {
     super();
@@ -178,13 +188,22 @@ export class Engine extends EventEmitter {
    */
   start(): void {
     if (this.started) return;
-    const claim = this.store.claimEngine({ pid: process.pid, token: this.lockToken }, lockIsLive);
-    if (!claim.ok) {
-      const who = claim.holder.pid === process.pid ? 'another engine in this process' : `process ${claim.holder.pid}`;
+    const heldBefore = this.store.hasProcessLock();
+    const osLock = this.store.holdProcessLock();
+    const refuse = (holder: EngineLock | null): never => {
+      if (osLock === 'held' && !heldBefore) this.store.releaseProcessLock();
+      const who = !holder ? 'another process'
+        : holder.pid === process.pid ? 'another engine in this process' : `process ${holder.pid}`;
+      const since = holder ? `, since ${new Date(holder.claimedAt).toISOString()}` : '';
       throw new EngineError('invalid_state',
-        `a factory is already running on this repository (${who}, since ${new Date(claim.holder.claimedAt).toISOString()}); ` +
+        `a factory is already running on this repository (${who}${since}); ` +
         'stop it first — only one engine may work a repository at a time');
-    }
+    };
+    // Someone holds the operating-system lock: a live engine, even if its row is not written yet.
+    if (osLock === 'busy') refuse(this.store.engineLock());
+    const claim = this.store.claimEngine({ pid: process.pid, token: this.lockToken }, (h) => lockIsLive(h, osLock));
+    if (!claim.ok) refuse(claim.holder);
+    this.ownsProcessLock = osLock === 'held';
     liveEngines.add(this.lockToken);
     this.started = true;
     this.recover();
@@ -231,6 +250,10 @@ export class Engine extends EventEmitter {
       if (!this.started) {   // not restarted while the jobs were settling
         liveEngines.delete(this.lockToken);
         try { this.store.releaseEngine(this.lockToken); } catch { /* store closed */ }
+        if (this.ownsProcessLock) {
+          this.ownsProcessLock = false;
+          this.store.releaseProcessLock();
+        }
       }
       if (wasStarted) this.event(null, 'factory.stopped', {});
       this.checkIdle();
