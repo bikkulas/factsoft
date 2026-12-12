@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  commandSpawn, envGet, gitPlatformEnv, isWindows, killProcessTree, pidAlive, resolveCommand, samePath,
+  commandSpawn, envGet, gitPlatformEnv, isWindows, killProcessTree, pidAlive, removePath, resolveCommand, samePath,
   shellQuote, shellSpawn, spawnDetached,
 } from '../src/platform.ts';
 import { runProcess, runShell } from '../src/runners.ts';
@@ -178,6 +178,35 @@ test('killProcessTree stops a child and its grandchild; pidAlive tells', async (
     };
     assert.ok(!pidAlive(pids[1]) || zombie(pids[1]), 'the grandchild is gone');
     killProcessTree(child, 'SIGKILL');   // on a finished child: a no-op, never an error
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('removePath removes a tree that holds read-only files (git objects are read-only)', (t) => {
+  const root = tmpRoot('foundry-remove-');
+  try {
+    // For the record in the test output: what this Node's own rmSync does with a read-only file.
+    const probe = join(root, 'probe');
+    mkdirSync(probe);
+    writeFileSync(join(probe, 'file'), 'x');
+    chmodSync(join(probe, 'file'), 0o444);
+    try {
+      rmSync(probe, { recursive: true, force: true });
+      t.diagnostic(`plain rmSync removed a read-only file (node ${process.version}, ${process.platform})`);
+    } catch (err) {
+      t.diagnostic(`plain rmSync failed on a read-only file (node ${process.version}, ${process.platform}): ${(err as Error).message}`);
+    }
+
+    const tree = join(root, 'tree');
+    mkdirSync(join(tree, 'objects', 'ab'), { recursive: true });
+    for (const file of [join(tree, 'objects', 'ab', 'cdef'), join(tree, 'top')]) {
+      writeFileSync(file, 'x');
+      chmodSync(file, 0o444);
+    }
+    removePath(tree);
+    assert.equal(existsSync(tree), false);
+    removePath(tree);   // gone already: not an error
   } finally {
     cleanup(root);
   }

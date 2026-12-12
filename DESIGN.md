@@ -232,8 +232,11 @@ thing on `windows-latest`.
   short names, letter case; compared case-insensitively on Windows) wherever a
   path from git (`C:/Users/…`) is compared with one from Node. Paths handed to
   git are passed as separate arguments and need no conversion.
-- **Locked files** — `removePath` retries for ~1 s on Windows (worktree
-  removal, demo cleanup, scratch index); `replaceFile` retries the atomic
+- **Locked and read-only files** — on Windows `removePath` (worktree
+  removal, demo cleanup, scratch index), when its first attempt fails, clears
+  the read-only attribute below the path (git's object files have it, and
+  Node 24's `rmSync`, the one in the desktop app, does not clear it) and
+  retries for a few seconds while an exiting process lets go; `replaceFile` retries the atomic
   config rename. Every `Store` is closed before its directory is removed:
   an open SQLite file cannot be deleted there.
 - **Long paths** — `gitPlatformEnv` adds `core.longpaths=true` through
@@ -446,7 +449,8 @@ ignores SIGTERM) and skipped on Windows with that reason.
 
 `npm test` and `npm run typecheck` must both pass, on Linux and on Windows.
 CI (`.github/workflows/ci.yml`): push and pull_request, `ubuntu-latest` +
-`windows-latest`, Node 22 (>= 22.18 checked), `npm ci`, typecheck, tests via
+`windows-latest`, Node 22 (>= 22.18 checked) plus Node 24 on Windows (what
+the desktop app's Electron bundles), `npm ci`, typecheck, tests via
 `scripts/ci-run.mjs` (tees a log; on Windows removes Git Bash's Unix tools
 from PATH). On failure `scripts/ci-annotate.mjs` emits one short `::error::`
 annotation per failing test (recorded by the `scripts/ci-reporter.mjs` test

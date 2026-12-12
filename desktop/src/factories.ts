@@ -216,14 +216,19 @@ export async function openFactory(root: string, webDir: string): Promise<Running
  * scripted mock agents, three orders queued. Needs git and nothing else. The
  * repository is deleted when the factory is shut down.
  */
-export async function startDemo(webDir: string): Promise<RunningFactory> {
+export async function startDemo(webDir: string, log: (message: string) => void = () => {}): Promise<RunningFactory> {
   if (resolveCommand('git') === null) {
     throw new Error('Git is not installed on this computer. The demo needs Git to create its sample repository.');
   }
   // Canonical: git reports worktree paths resolved (a Windows temp path may be an 8.3 short name).
   const repo = canonicalPath(mkdtempSync(join(tmpdir(), 'foundry-demo-')));
   const cleanup = (): void => {
-    try { removePath(repo); } catch { /* left for the system's temp cleanup */ }
+    try {
+      removePath(repo);
+    } catch (err) {
+      // Left for the system's temp cleanup, but said: a leftover is a bug worth seeing in main.log.
+      log(`the demo repository could not be removed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
   try {
     const config = await createDemoRepo(repo);

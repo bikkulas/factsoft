@@ -6,8 +6,8 @@
 
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { accessSync, constants, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
-import { posix, win32 } from 'node:path';
+import { accessSync, chmodSync, constants, lstatSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { join, posix, win32 } from 'node:path';
 
 export const isWindows = process.platform === 'win32';
 
@@ -213,12 +213,38 @@ export function samePath(a: string, b: string): boolean {
 }
 
 /**
- * Removes a file or directory tree. On Windows a file that is still open
- * (a process that is just exiting, a virus scanner, the search indexer)
- * cannot be deleted, so the removal is retried for about a second there.
+ * Removes a file or directory tree. Two things make that fail on Windows:
+ * - a read-only file (everything under `.git/objects`) cannot be deleted, and
+ *   the `rmSync` of Node 24 (the one inside the desktop app) does not clear the
+ *   attribute itself the way Node 22's does;
+ * - a file that is still open (a process that is just exiting, a virus
+ *   scanner, the search indexer) cannot be deleted either.
+ * So when the first attempt fails there, the tree is made writable and the
+ * removal is retried for a few seconds.
  */
 export function removePath(path: string): void {
-  rmSync(path, { recursive: true, force: true, maxRetries: isWindows ? 10 : 2, retryDelay: 100 });
+  if (!isWindows) {
+    rmSync(path, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
+    return;
+  }
+  try {
+    rmSync(path, { recursive: true, force: true });
+  } catch {
+    makeWritable(path);
+    rmSync(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+}
+
+/** Clears the read-only attribute on `path` and everything below it. Best effort; links are not followed. */
+export function makeWritable(path: string): void {
+  let stat;
+  try { stat = lstatSync(path); } catch { return; }
+  if (stat.isSymbolicLink()) return;
+  try { chmodSync(path, stat.isDirectory() ? 0o777 : 0o666); } catch { /* the removal reports what is left */ }
+  if (!stat.isDirectory()) return;
+  let names: string[];
+  try { names = readdirSync(path); } catch { return; }
+  for (const name of names) makeWritable(join(path, name));
 }
 
 function sleepSync(ms: number): void {

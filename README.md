@@ -313,7 +313,7 @@ npm run typecheck
 
 The suite runs unchanged on Linux, macOS and Windows; its fixtures are Node
 scripts, not shell scripts. CI (`.github/workflows/ci.yml`) runs typecheck and
-tests on `ubuntu-latest` and `windows-latest` with Node 22; on Windows, Git
+tests on `ubuntu-latest` and `windows-latest` with Node 22, and on Windows also with Node 24 (the Node inside the desktop app); on Windows, Git
 Bash's Unix tools are taken off PATH first so the run proves they are not
 needed. When a run fails, each failing test (name, file, first lines of the
 error) is published as a GitHub error annotation.

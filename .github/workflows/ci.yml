@@ -13,13 +13,19 @@ concurrency:
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.os }}, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        node: [22]
+        include:
+          # The desktop app runs the core on Electron's Node 24, whose fs differs
+          # from Node 22's on Windows (rmSync and read-only files).
+          - os: windows-latest
+            node: 24
     steps:
       # Windows keeps Git's default core.autocrlf=true on purpose: that is what
       # users have. The repository's .gitattributes pins its own files to LF.
@@ -27,7 +33,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: npm
 
       - name: Git identity for the tests
@@ -53,4 +59,4 @@ jobs:
       # annotations in the API). One short "::error::" per failing test, capped.
       - name: Report failures as annotations
         if: failure()
-        run: node scripts/ci-annotate.mjs "${{ matrix.os }}" --failures test-failures.jsonl --log typecheck.log --log test.log
+        run: node scripts/ci-annotate.mjs "${{ matrix.os }} node ${{ matrix.node }}" --failures test-failures.jsonl --log typecheck.log --log test.log

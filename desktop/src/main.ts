@@ -389,7 +389,7 @@ function registerIpc(): void {
 
   handle('launcher:start-demo', fromLauncher, (...args) => {
     noArgs(args);
-    return opening('demo', () => startDemo(webDir));
+    return opening('demo', () => startDemo(webDir, log));
   });
 
   handle('launcher:choose-repo', fromLauncher, async (...args) => {
