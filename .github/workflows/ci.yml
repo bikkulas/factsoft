@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      # Windows keeps Git's default core.autocrlf=true on purpose: that is what
+      # users have. The repository's .gitattributes pins its own files to LF.
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Git identity for the tests
+        run: |
+          git config --global user.name "Foundry CI"
+          git config --global user.email "ci@foundry.invalid"
+          git config --global init.defaultBranch main
+          git --version
+
+      - run: npm ci
+
+      # ci-run checks Node >= 22.18, copies the output to a file and, on Windows,
+      # drops Git Bash's Unix tools from PATH so the run proves Foundry works
+      # without them.
+      - name: Typecheck
+        run: node scripts/ci-run.mjs typecheck.log npm run typecheck
+
+      - name: Test
+        if: ${{ !cancelled() }}   # also after a failed typecheck: both results are worth having
+        run: node scripts/ci-run.mjs test.log npm run test:ci
+
+      # Job logs are not always readable afterwards; annotations are (check-run
+      # annotations in the API). One short "::error::" per failing test, capped.
+      - name: Report failures as annotations
+        if: failure()
+        run: node scripts/ci-annotate.mjs "${{ matrix.os }}" --failures test-failures.jsonl --log typecheck.log --log test.log

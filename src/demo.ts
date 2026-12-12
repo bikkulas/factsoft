@@ -7,6 +7,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { addExclude, gitSync } from './git.ts';
 import { foundryDir, saveConfig } from './config.ts';
+import { nodeRunEnv, shellQuote } from './platform.ts';
 import type { FactoryConfig } from './types.ts';
 
 export const DEMO_MOCK_SCRIPT = 'demo-mock.mjs';
@@ -279,6 +280,20 @@ export default async function demoAgent(req) {
 }
 `;
 
+/**
+ * The verify gate of the demo: the sample library's tests (`node --test`, what
+ * its `npm test` runs), started with the executable Foundry itself runs on.
+ * A packaged desktop app has no `node` or `npm` on PATH, and inside Electron
+ * the executable only acts as Node with ELECTRON_RUN_AS_NODE set.
+ */
+export function demoVerifyGate(): { commands: string[]; env?: Record<string, string> } {
+  const env = nodeRunEnv();
+  return {
+    commands: [`${shellQuote(process.execPath)} --test`],
+    ...(Object.keys(env).length ? { env } : {}),
+  };
+}
+
 /** The demo line: the default stations, with short prompts, on the mock runner. */
 export function demoConfig(repo: string): FactoryConfig {
   return {
@@ -293,7 +308,7 @@ export function demoConfig(repo: string): FactoryConfig {
       { id: 'spec', kind: 'agent', title: 'Specify', prompt: SPEC_PROMPT, writes: false },
       { id: 'plan', kind: 'agent', title: 'Plan', prompt: PLAN_PROMPT, writes: false },
       { id: 'build', kind: 'agent', title: 'Build', prompt: BUILD_PROMPT, writes: true },
-      { id: 'verify', kind: 'gate', title: 'Verify', commands: ['npm test'], timeoutSec: 120, reworkTo: 'build' },
+      { id: 'verify', kind: 'gate', title: 'Verify', ...demoVerifyGate(), timeoutSec: 120, reworkTo: 'build' },
       { id: 'review', kind: 'review', title: 'Review', prompt: REVIEW_PROMPT, reworkTo: 'build' },
       { id: 'ship', kind: 'ship', title: 'Ship', shipMode: 'branch' },
     ],
@@ -315,6 +330,9 @@ export async function createDemoRepo(dir: string): Promise<FactoryConfig> {
   writeFileSync(join(repo, 'test', 'slug.test.js'), SLUG_TEST_JS);
 
   gitSync(repo, ['init', '--quiet', '--initial-branch=main']);
+  // Git for Windows checks text files out with CRLF by default; the sample
+  // repository keeps the line endings the files are written with.
+  gitSync(repo, ['config', 'core.autocrlf', 'false']);
   gitSync(repo, ['add', '-A']);
   gitSync(repo, [
     '-c', 'user.name=Foundry Demo', '-c', 'user.email=demo@localhost', '-c', 'commit.gpgsign=false',

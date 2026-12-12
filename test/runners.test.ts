@@ -1,11 +1,12 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { claudeArgs, createRunner, runProcess, RunnerError } from '../src/runners.ts';
+import { commandSpawn, samePath } from '../src/platform.ts';
+import { claudeArgs, createRunner, runProcess, runShell, RunnerError } from '../src/runners.ts';
 import type { RunnerRequest, StationKind } from '../src/types.ts';
+import { cleanup, installProgram, isWindows, lf, nodeCmd, nodeScriptCmd, tmpRoot } from './helpers.ts';
 
 let root = '';
 let work = '';
@@ -15,7 +16,9 @@ let savedPath: string | undefined;
 
 // A stand-in for the `claude` CLI: records how it was invoked, then replays a
 // stream-json transcript chosen by FAKE_CLAUDE_MODE. The real CLI is never run.
-const FAKE_CLAUDE = `#!/usr/bin/env node
+// It is installed as `claude` on PATH: an sh launcher on POSIX, `claude.cmd`
+// on Windows (the shape of the npm shim the real CLI has there).
+const FAKE_CLAUDE = `
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const mode = process.env.FAKE_CLAUDE_MODE || 'ok';
@@ -64,7 +67,7 @@ process.stdin.on('end', async () => {
   } else if (mode === 'no-result') {
     emit(assistant([{ type: 'text', text: 'I was cut off' }]));
   } else if (mode === 'hang') {
-    const child = spawn('sleep', ['300'], { stdio: 'inherit' });
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' });
     fs.writeFileSync(process.env.FAKE_CLAUDE_PIDS, process.pid + ' ' + child.pid);
     emit(assistant([{ type: 'text', text: 'working…' }]));
     setInterval(() => {}, 1000);
@@ -72,15 +75,38 @@ process.stdin.on('end', async () => {
 });
 `;
 
+// Copies stdin to stdout, then prints what the command runner put in the
+// environment and the working directory; one progress line on stderr.
+const ECHO_ENV = `
+let stdin = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (d) => { stdin += d; });
+process.stdin.on('end', () => {
+  const e = process.env;
+  process.stdout.write(stdin + '|' + [e.FOUNDRY_ORDER, e.FOUNDRY_STATION, e.FOUNDRY_WRITES, process.cwd()].join('|') + '\\n');
+  process.stderr.write('progress\\n');
+});
+`;
+
+// A process tree: starts a child that shares its stdio, records both pids
+// in the file named by argv[2], and never exits on its own.
+const TREE = `
+const { spawn } = require('node:child_process');
+const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' });
+require('node:fs').writeFileSync(process.argv[2], process.pid + ' ' + child.pid);
+setInterval(() => {}, 1000);
+`;
+
 before(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), 'foundry-runners-')));
+  root = tmpRoot('foundry-runners-');
   work = join(root, 'work');
   binDir = join(root, 'bin');
   callLog = join(root, 'claude-call.json');
   mkdirSync(work);
   mkdirSync(binDir);
-  writeFileSync(join(binDir, 'claude'), FAKE_CLAUDE);
-  chmodSync(join(binDir, 'claude'), 0o755);
+  installProgram(binDir, 'claude', FAKE_CLAUDE);
+  writeFileSync(join(root, 'echo-env.cjs'), ECHO_ENV);
+  writeFileSync(join(root, 'tree.cjs'), TREE);
   savedPath = process.env.PATH;
   process.env.PATH = `${binDir}${delimiter}${savedPath ?? ''}`;
   process.env.FAKE_CLAUDE_LOG = callLog;
@@ -93,7 +119,7 @@ after(() => {
   delete process.env.FAKE_CLAUDE_LOG;
   delete process.env.FAKE_CLAUDE_PIDS;
   delete process.env.FAKE_CLAUDE_MODE;
-  rmSync(root, { recursive: true, force: true });
+  cleanup(root);
 });
 
 interface Harness { req: RunnerRequest; logs: string[]; abort: AbortController }
@@ -163,22 +189,52 @@ test('createRunner rejects unknown types and a command runner without a command'
 // ------------------------------------------------------------------ command
 
 test('command runner: prompt on stdin, stdout is the text, env is set, cwd is the workspace', async () => {
-  const runner = createRunner({
-    type: 'command',
-    command: 'cat; echo "|$FOUNDRY_ORDER|$FOUNDRY_STATION|$FOUNDRY_WRITES|$(pwd)"; echo progress >&2',
-  }, root);
-  const { req, logs } = request({ prompt: 'hello $(rm -rf nothing) `x`', writes: true });
+  const runner = createRunner({ type: 'command', command: nodeScriptCmd(join(root, 'echo-env.cjs')) }, root);
+  // The prompt is data: nothing in it may be interpreted by either shell.
+  const prompt = 'hello $(rm -rf nothing) `x` %PATH% "quoted" & echo pwned';
+  const { req, logs } = request({ prompt, writes: true });
   const res = await runner.run(req);
-  assert.equal(res.text, `hello $(rm -rf nothing) \`x\`|wo-0007|build|1|${work}\n`);
+  const [echoed, order, station, writes, cwd] = res.text.split('|');
+  assert.deepEqual([echoed, order, station, writes], [prompt, 'wo-0007', 'build', '1']);
+  assert.ok(cwd.endsWith('\n') && samePath(cwd.trim(), work), `runs in the workspace: ${cwd}`);
   assert.equal(res.costUsd, 0);
   assert.deepEqual(logs, ['progress']);
 
-  const ro = await createRunner({ type: 'command', command: 'echo $FOUNDRY_WRITES' }, root).run(request().req);
-  assert.equal(ro.text, '0\n');
+  // The command itself is a shell command line: the platform's shell expands its variables.
+  const echoWrites = isWindows ? 'echo %FOUNDRY_WRITES%' : 'echo $FOUNDRY_WRITES';
+  const ro = await createRunner({ type: 'command', command: echoWrites }, root).run(request().req);
+  assert.equal(lf(ro.text), '0\n');
+});
+
+test('shell command lines keep their quoting: quoted program path and quoted arguments with spaces', async () => {
+  const dir = join(root, 'dir with spaces');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'args.cjs'), 'process.stdout.write(JSON.stringify(process.argv.slice(2)));');
+  const res = await runShell(nodeScriptCmd(join(dir, 'args.cjs'), 'one two', 'a&b', 'x y z'), { cwd: work });
+  assert.equal(res.code, 0, res.combined);
+  assert.deepEqual(JSON.parse(res.stdout), ['one two', 'a&b', 'x y z']);
+
+  // Two commands chained the way a gate would write them work in both shells.
+  const chained = await runShell(`${nodeCmd("console.log('first')")} && ${nodeCmd("console.log('second')")}`, { cwd: work });
+  assert.deepEqual(lf(chained.stdout).trim().split('\n'), ['first', 'second']);
+  const stops = await runShell(`${nodeCmd('process.exitCode=4')} && ${nodeCmd("console.log('never')")}`, { cwd: work });
+  assert.equal(stops.code, 4);
+  assert.equal(stops.stdout, '');
+});
+
+test('a program installed as a launcher on PATH receives its arguments intact', async () => {
+  const shim = installProgram(binDir, 'show-args', 'process.stdout.write(JSON.stringify(process.argv.slice(2)));');
+  const args = ['--flag', 'two words', 'Read,Glob,Grep', 'a&b|c', 'semi;colon', 'paren(s)', 'caret^', 'C:\\dir\\'];
+  const spec = commandSpawn(shim, args);
+  const res = await runProcess(spec.file, spec.args, { cwd: work, windowsVerbatimArguments: spec.windowsVerbatimArguments });
+  assert.equal(res.code, 0, res.combined);
+  assert.deepEqual(JSON.parse(res.stdout), args);
 });
 
 test('command runner: non-zero exit throws with stderr in the message', async () => {
-  const runner = createRunner({ type: 'command', command: 'echo partial; echo "bad thing happened" >&2; exit 7' }, root);
+  const runner = createRunner({
+    type: 'command', command: nodeCmd("console.log('partial');console.error('bad thing happened');process.exitCode=7"),
+  }, root);
   const err = await rejection(runner.run(request().req));
   assert.equal(err.reason, 'failed');
   assert.match(err.message, /exited with 7/);
@@ -188,31 +244,26 @@ test('command runner: non-zero exit throws with stderr in the message', async ()
 test('command runner: a command that ignores stdin does not break on a large prompt', async () => {
   const runner = createRunner({ type: 'command', command: 'echo done' }, root);
   const res = await runner.run(request({ prompt: 'x'.repeat(2_000_000) }).req);
-  assert.equal(res.text, 'done\n');
+  assert.equal(lf(res.text), 'done\n');
 });
 
-test('command runner: timeout kills the whole process group', async () => {
+test('command runner: timeout kills the whole process tree', async () => {
   const pidFile = join(root, 'timeout.pids');
-  const runner = createRunner({
-    type: 'command',
-    command: `sleep 300 & echo "$$ $!" > '${pidFile}'; wait`,
-  }, root);
+  const runner = createRunner({ type: 'command', command: nodeScriptCmd(join(root, 'tree.cjs'), pidFile) }, root);
   const started = Date.now();
-  const err = await rejection(runner.run(request({ timeoutSec: 0.4 }).req));
+  // Long enough for two Node processes to start on a slow machine before the timeout strikes.
+  const err = await rejection(runner.run(request({ timeoutSec: 2.5 }).req));
   assert.equal(err.reason, 'timeout');
-  assert.match(err.message, /timed out after 0\.4s/);
-  assert.ok(Date.now() - started < 5000, 'returned promptly');
+  assert.match(err.message, /timed out after 2\.5s/);
+  assert.ok(Date.now() - started < 10_000, 'returned promptly');
   const pids = readFileSync(pidFile, 'utf8').trim().split(' ').map(Number);
   assert.equal(pids.length, 2);
-  assert.ok(await waitDead(pids), `shell and its background child must be dead: ${pids.join(',')}`);
+  assert.ok(await waitDead(pids), `the command and its child must be dead: ${pids.join(',')}`);
 });
 
-test('command runner: abort kills the whole process group', async () => {
+test('command runner: abort kills the whole process tree', async () => {
   const pidFile = join(root, 'abort.pids');
-  const runner = createRunner({
-    type: 'command',
-    command: `sleep 300 & echo "$$ $!" > '${pidFile}'; wait`,
-  }, root);
+  const runner = createRunner({ type: 'command', command: nodeScriptCmd(join(root, 'tree.cjs'), pidFile) }, root);
   const { req, abort } = request();
   const running = rejection(runner.run(req));
   const pids = (await waitForFile(pidFile)).trim().split(' ').map(Number);
@@ -221,15 +272,18 @@ test('command runner: abort kills the whole process group', async () => {
   const err = await running;
   assert.equal(err.reason, 'aborted');
   assert.equal(err.name, 'AbortError');
-  assert.ok(await waitDead(pids), `shell and its background child must be dead: ${pids.join(',')}`);
+  assert.ok(await waitDead(pids), `the command and its child must be dead: ${pids.join(',')}`);
 });
 
-test('command runner: a child that ignores SIGTERM is SIGKILLed', async () => {
+// Windows has no SIGTERM a process could ignore: taskkill /F is the only, always forceful, way to stop a tree.
+test('command runner: a child that ignores SIGTERM is SIGKILLed', { skip: isWindows && 'POSIX only: Windows has no SIGTERM to ignore' }, async () => {
   const pidFile = join(root, 'stubborn.pid');
-  const runner = createRunner({
-    type: 'command',
-    command: `trap '' TERM; echo $$ > '${pidFile}'; while :; do sleep 0.1; done`,
-  }, root);
+  writeFileSync(join(root, 'stubborn.cjs'), `
+    process.on('SIGTERM', () => {});
+    require('node:fs').writeFileSync(process.argv[2], String(process.pid));
+    setInterval(() => {}, 100);
+  `);
+  const runner = createRunner({ type: 'command', command: nodeScriptCmd(join(root, 'stubborn.cjs'), pidFile) }, root);
   const { req, abort } = request();
   const running = rejection(runner.run(req));
   const pid = Number((await waitForFile(pidFile)).trim());
@@ -241,7 +295,7 @@ test('command runner: a child that ignores SIGTERM is SIGKILLed', async () => {
 
 test('command runner: an already aborted signal never starts the command', async () => {
   const marker = join(root, 'should-not-exist');
-  const runner = createRunner({ type: 'command', command: `touch '${marker}'` }, root);
+  const runner = createRunner({ type: 'command', command: nodeCmd("require('fs').writeFileSync(process.argv[1],'')", marker) }, root);
   const { req, abort } = request();
   abort.abort();
   const err = await rejection(runner.run(req));
@@ -250,9 +304,9 @@ test('command runner: an already aborted signal never starts the command', async
 });
 
 test('runProcess: combined output keeps the tail under the cap; missing program rejects', async () => {
-  const res = await runProcess('sh', ['-c', 'i=0; while [ $i -lt 2000 ]; do echo "line $i"; i=$((i+1)); done; echo oops >&2; exit 2'], {
-    cwd: work, maxOutputBytes: 1024,
-  });
+  // stderr is written well after stdout so the order the two pipes are read in cannot vary.
+  const noisy = "for(let i=0;i<2000;i++)console.log('line '+i);setTimeout(()=>{console.error('oops');process.exitCode=2},300)";
+  const res = await runProcess(process.execPath, ['-e', noisy], { cwd: work, maxOutputBytes: 1024 });
   assert.equal(res.code, 2);
   assert.equal(res.timedOut, false);
   assert.equal(res.aborted, false);
@@ -303,7 +357,7 @@ test('mock runner: script resolved relative to the factory dir; may write files;
   const review = await runner.run(request({ kind: 'review' }).req);
   assert.deepEqual(review, { text: 'looks fine\nVERDICT: PASS', costUsd: 0 });
 
-  const abs = createRunner({ type: 'mock', script: join(root, 'mock-script.mjs') }, '/nonexistent');
+  const abs = createRunner({ type: 'mock', script: join(root, 'mock-script.mjs') }, join(root, 'nonexistent'));
   assert.match((await abs.run(request({ kind: 'review' }).req)).text, /VERDICT: PASS/);
 });
 
@@ -376,7 +430,7 @@ test('claude-code runner: parses stream-json, forwards text and tool use, return
     ]);
     const call = JSON.parse(readFileSync(callLog, 'utf8'));
     assert.equal(call.stdin, 'Implement the thing.\nSecond line with "quotes" and $VARS', 'prompt arrives on stdin, verbatim');
-    assert.equal(call.cwd, work, 'runs in the workspace');
+    assert.ok(samePath(call.cwd, work), `runs in the workspace: ${call.cwd}`);
     assert.equal(call.claudecode, null, 'nested-session marker is not inherited');
     assert.deepEqual(call.args, [
       '-p', '--output-format', 'stream-json', '--verbose',
@@ -466,7 +520,7 @@ test('claude-code runner: timeout kills claude and its children', async () => {
   process.env.FAKE_CLAUDE_MODE = 'hang';
   const pidFile = process.env.FAKE_CLAUDE_PIDS as string;
   rmSync(pidFile, { force: true });
-  const err = await rejection(createRunner({ type: 'claude-code' }, root).run(request({ timeoutSec: 1 }).req));
+  const err = await rejection(createRunner({ type: 'claude-code' }, root).run(request({ timeoutSec: 3 }).req));
   assert.equal(err.reason, 'timeout');
   const pids = readFileSync(pidFile, 'utf8').trim().split(' ').map(Number);
   assert.ok(await waitDead(pids), `claude and its child must be dead: ${pids.join(',')}`);

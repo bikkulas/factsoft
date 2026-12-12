@@ -9,9 +9,10 @@
 // returned as values (false / null / { ok: false }).
 
 import { execFile, execFileSync } from 'node:child_process';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { gitPlatformEnv, removePath } from './platform.ts';
 
 const MAX_BUFFER = 64 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -52,7 +53,8 @@ function gitEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
   env.GIT_TERMINAL_PROMPT = '0';
   env.GIT_OPTIONAL_LOCKS = '0';
   env.LC_ALL = 'C';
-  return { ...env, ...extra };
+  // Windows: core.longpaths, so deep worktree paths are not cut off at 260 characters.
+  return gitPlatformEnv({ ...env, ...extra });
 }
 
 /** Runs `git <args>` in `cwd`; throws GitError on non-zero exit unless `allowFail`. */
@@ -209,7 +211,7 @@ export async function ensureWorktree(
   // Forget worktrees whose directories were deleted behind git's back,
   // otherwise the branch still counts as "checked out" and add fails.
   await git(repo, ['worktree', 'prune']);
-  if (existsSync(workspace)) rmSync(workspace, { recursive: true, force: true });
+  if (existsSync(workspace)) removePath(workspace);
   mkdirSync(dirname(workspace), { recursive: true });
   if (await branchExists(repo, branch)) {
     await git(repo, ['worktree', 'add', '--', workspace, branch]);
@@ -227,7 +229,8 @@ export async function ensureWorktree(
 export async function removeWorktree(repo: string, workspace: string): Promise<void> {
   if (existsSync(workspace)) {
     const r = await git(repo, ['worktree', 'remove', '--force', '--', workspace], { allowFail: true });
-    if (r.code !== 0 || existsSync(workspace)) rmSync(workspace, { recursive: true, force: true });
+    // Windows cannot delete files that are still open; removePath retries while a just-killed process lets go.
+    if (r.code !== 0 || existsSync(workspace)) removePath(workspace);
   }
   await git(repo, ['worktree', 'prune'], { allowFail: true });
 }
@@ -289,7 +292,7 @@ export async function diffAgainstBase(
     const d = await git(workspace, ['diff', '--cached', ...DIFF_FLAGS, base, '--'], { env });
     return capText(d.stdout, maxBytes);
   } finally {
-    rmSync(scratch.dir, { recursive: true, force: true });
+    try { removePath(scratch.dir); } catch { /* a leftover temp directory must not fail the diff */ }
   }
 }
 
@@ -310,7 +313,7 @@ export function diffAgainstBaseSync(
     const d = gitSync(workspace, ['diff', '--cached', ...DIFF_FLAGS, base, '--'], { env });
     return capText(d.stdout, maxBytes);
   } finally {
-    rmSync(scratch.dir, { recursive: true, force: true });
+    try { removePath(scratch.dir); } catch { /* a leftover temp directory must not fail the diff */ }
   }
 }
 

@@ -1,13 +1,17 @@
 // Runners execute one agent/review station run: claude-code (the real thing),
 // command (any program that reads a prompt on stdin), mock (scripted, for the
 // demo and tests). All of them honour req.signal and req.timeoutSec, and
-// child processes are killed as a whole process group.
+// child processes are killed as a whole tree (process group on POSIX,
+// taskkill /T on Windows; see platform.ts).
 
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  commandSpawn, gitPlatformEnv, isWindows, killProcessTree, resolveCommand, shellSpawn, spawnDetached,
+} from './platform.ts';
 import type { Runner, RunnerConfig, RunnerRequest, RunnerResult } from './types.ts';
 
 const KILL_GRACE_MS = 2000;
@@ -82,6 +86,8 @@ export interface ProcessOptions {
   maxOutputBytes?: number;          // cap per captured stream; the tail is kept (default 8 MB)
   onStdoutLine?: (line: string) => void;
   onStderrLine?: (line: string) => void;
+  /** Windows only: `args` are a finished command line (see platform.ts SpawnSpec). */
+  windowsVerbatimArguments?: boolean;
 }
 
 export interface ProcessResult {
@@ -95,11 +101,13 @@ export interface ProcessResult {
 }
 
 /**
- * Spawns a program (argument array, no shell) in its own process group and
- * captures its output. On abort or timeout the whole group gets SIGTERM, then
- * SIGKILL after 2 s. Resolves with what happened — `timedOut` / `aborted` /
+ * Spawns a program (argument array, no shell) and captures its output. On
+ * abort or timeout the whole process tree is stopped: on POSIX the child's
+ * process group gets SIGTERM, then SIGKILL after 2 s; on Windows, where a
+ * console program cannot be asked to stop, the tree is terminated at once
+ * with taskkill. Resolves with what happened — `timedOut` / `aborted` /
  * exit code — and rejects only if the program cannot be started.
- * The engine can use this for gate commands: runProcess('sh', ['-c', cmd], …).
+ * For a shell command line use runShell().
  */
 export function runProcess(file: string, args: string[], opts: ProcessOptions): Promise<ProcessResult> {
   return new Promise((resolvePromise, reject) => {
@@ -119,9 +127,10 @@ export function runProcess(file: string, args: string[], opts: ProcessOptions): 
       child = spawn(file, args, {
         cwd: opts.cwd,
         env: opts.env ?? process.env,
-        detached: true,               // own process group, so we can kill the tree
+        detached: spawnDetached,      // POSIX: own process group, so we can kill the tree
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
+        windowsVerbatimArguments: opts.windowsVerbatimArguments === true,
       });
     } catch (e) {
       reject(new RunnerError(`cannot start ${file}: ${(e as Error).message}`));
@@ -135,11 +144,7 @@ export function runProcess(file: string, args: string[], opts: ProcessOptions): 
     let killTimer: NodeJS.Timeout | null = null;
     let giveUpTimer: NodeJS.Timeout | null = null;
 
-    const killGroup = (sig: NodeJS.Signals): void => {
-      if (child.pid === undefined) return;
-      try { process.kill(-child.pid, sig); }
-      catch { try { child.kill(sig); } catch { /* already gone */ } }
-    };
+    const killGroup = (sig: NodeJS.Signals): void => killProcessTree(child, sig);
     const terminate = (): void => {
       if (killTimer) return;
       killGroup('SIGTERM');
@@ -166,7 +171,8 @@ export function runProcess(file: string, args: string[], opts: ProcessOptions): 
       if (settled) return;
       settled = true;
       cleanup();
-      // The direct child is gone; make sure nothing it started lingers.
+      // The direct child is gone; make sure nothing it started lingers
+      // (POSIX: the group outlives its leader. Windows: nothing to address).
       if (timedOut || aborted) killGroup('SIGKILL');
       try { outLines?.end(); errLines?.end(); } catch { /* log callback failure must not mask the result */ }
       resolvePromise({
@@ -202,6 +208,21 @@ export function runProcess(file: string, args: string[], opts: ProcessOptions): 
       timer = setTimeout(() => { timedOut = true; terminate(); }, opts.timeoutSec * 1000);
     }
     opts.signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Runs a command line through the platform's shell (`sh -c` on POSIX,
+ * `cmd.exe /d /s /c` on Windows) with runProcess. Used for gate commands and
+ * the command runner. On Windows the environment also carries git's
+ * long-path setting, so git commands inside deep worktrees work.
+ */
+export function runShell(command: string, opts: ProcessOptions): Promise<ProcessResult> {
+  const spec = shellSpawn(command);
+  return runProcess(spec.file, spec.args, {
+    ...opts,
+    env: gitPlatformEnv(opts.env ?? process.env),
+    windowsVerbatimArguments: spec.windowsVerbatimArguments,
   });
 }
 
@@ -296,15 +317,32 @@ function claudeRunner(cfg: RunnerConfig): Runner {
   return {
     async run(req: RunnerRequest): Promise<RunnerResult> {
       const bin = process.env.FOUNDRY_CLAUDE_BIN || 'claude';
-      const env: NodeJS.ProcessEnv = { ...process.env };
+      const env: NodeJS.ProcessEnv = gitPlatformEnv({ ...process.env });
       // Foundry may itself be started from a Claude Code session; the child
       // must not think it is a nested interactive session.
       delete env.CLAUDECODE;
       delete env.CLAUDE_CODE_ENTRYPOINT;
       const state: ClaudeStreamState = { result: null, lastAssistantText: '' };
-      const res = await runProcess(bin, claudeArgs(cfg, req.writes), {
+      // POSIX: spawn looks the name up on PATH itself. Windows: `claude` may
+      // be claude.exe (native install) or claude.cmd (npm shim), which has to
+      // be found via PATH x PATHEXT and, for the shim, started through
+      // cmd.exe with safely quoted arguments. The prompt is never an argument.
+      let spec = { file: bin, args: claudeArgs(cfg, req.writes) } as ReturnType<typeof commandSpawn>;
+      if (isWindows) {
+        const found = resolveCommand(bin);
+        if (!found) {
+          throw new RunnerError(`cannot start ${bin}: command not found (is Claude Code installed and on PATH?)`);
+        }
+        try {
+          spec = commandSpawn(found, spec.args);
+        } catch (e) {
+          throw new RunnerError(`cannot start ${found}: ${(e as Error).message}`);
+        }
+      }
+      const res = await runProcess(spec.file, spec.args, {
         cwd: req.cwd,
         env,
+        windowsVerbatimArguments: spec.windowsVerbatimArguments,
         stdin: req.prompt,
         signal: req.signal,
         timeoutSec: req.timeoutSec,
@@ -342,7 +380,7 @@ function commandRunner(cfg: RunnerConfig): Runner {
   }
   return {
     async run(req: RunnerRequest): Promise<RunnerResult> {
-      const res = await runProcess('sh', ['-c', command], {
+      const res = await runShell(command, {
         cwd: req.cwd,
         env: {
           ...process.env,

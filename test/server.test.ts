@@ -2,32 +2,33 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import type { IncomingHttpHeaders } from 'node:http';
 import { connect } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Engine } from '../src/engine.ts';
 import { createServer } from '../src/server.ts';
 import type { FoundryServer } from '../src/server.ts';
+import { samePath } from '../src/platform.ts';
 import { Store } from '../src/store.ts';
 import type {
   FactoryConfig, FactoryEvent, Runner, RunnerRequest, RunnerResult, StationRun, WorkOrder,
 } from '../src/types.ts';
+import { cleanup, fileExistsCmd, isWindows, isolatedGitEnv, tmpRoot } from './helpers.ts';
 
-const root = mkdtempSync(join(tmpdir(), 'foundry-server-'));
+const root = tmpRoot('foundry-server-');
 const CLI = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 
-after(() => { rmSync(root, { recursive: true, force: true }); });
+after(() => { cleanup(root); });
 
 // ------------------------------------------------------------------ harness
 
 function sh(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, {
     cwd, encoding: 'utf8',
-    env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+    env: isolatedGitEnv(),
   }).trim();
 }
 
@@ -38,6 +39,7 @@ function makeRepo(): string {
   sh(repo, 'config', 'user.name', 'Test User');
   sh(repo, 'config', 'user.email', 'test@example.com');
   sh(repo, 'config', 'commit.gpgsign', 'false');
+  sh(repo, 'config', 'core.autocrlf', 'false');   // byte-exact assertions; Git for Windows defaults to CRLF checkouts
   writeFileSync(join(repo, 'README.md'), '# sample\n');
   sh(repo, 'add', '-A');
   sh(repo, 'commit', '--quiet', '-m', 'initial');
@@ -60,7 +62,7 @@ function makeConfig(repo: string, withHuman: boolean): FactoryConfig {
     runner: 'mock', runners: { mock: { type: 'mock' } },
     line: [
       { id: 'build', kind: 'agent', writes: true, prompt: 'BUILD {{title}}' },
-      { id: 'verify', kind: 'gate', commands: ['test -f feature.txt'], reworkTo: 'build' },
+      { id: 'verify', kind: 'gate', commands: [fileExistsCmd('feature.txt')], reworkTo: 'build' },
       ...(withHuman ? [{ id: 'approve', kind: 'human' as const, reworkTo: 'build' }] : []),
       { id: 'ship', kind: 'ship', shipMode: 'branch' },
     ],
@@ -512,6 +514,9 @@ describe('static files', () => {
       '/..%5cpackage.json', '/..\\package.json', '/a/../../package.json', '/%252e%252e/package.json',
       '//../package.json', '/./../package.json', '/app.js/../../package.json', '/%00', '/app.js%00.html',
       '/.git/config', '/%c0%ae%c0%ae/package.json', '/..;/package.json',
+      // Names Windows maps onto other files: drives, streams, devices, trailing dots/spaces, 8.3 short names.
+      '/C:/Windows/win.ini', '/c:../package.json', '/index.html::$DATA', '/index.html:stream', '/nul', '/NUL.txt',
+      '/con', '/com1.js', '/app.js.', '/app.js%20', '/index.html...', '/INDEX~1.HTM', '/sub./app.js',
     ];
     for (const path of paths) {
       const r = await call(rig.port, 'GET', path);
@@ -523,7 +528,7 @@ describe('static files', () => {
 
   test('a custom webDir is confined too, and directories are not served', async () => {
     const web = join(root, 'webroot', 'public');
-    execFileSync('mkdir', ['-p', join(web, 'sub')]);
+    mkdirSync(join(web, 'sub'), { recursive: true });
     writeFileSync(join(web, 'index.html'), '<p>hi</p>');
     writeFileSync(join(web, 'sub', 'a.txt'), 'inner');
     writeFileSync(join(root, 'webroot', 'secret.txt'), 'TOP SECRET');
@@ -692,7 +697,7 @@ describe('event stream', () => {
 // Child processes must not inherit the test runner's context: a nested
 // "node --test" (the demo's verify gate) would otherwise skip its tests.
 function childEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', ...extra };
+  const env: NodeJS.ProcessEnv = isolatedGitEnv(extra);
   delete env.NODE_TEST_CONTEXT;
   return env;
 }
@@ -792,7 +797,9 @@ describe('CLI', () => {
     assert.ok(existsSync(join(repo, '.foundry', 'factory.json')), 'the factory belongs to the repository root');
     assert.equal(existsSync(join(sub, '.foundry')), false);
     const config = JSON.parse(readFileSync(join(repo, '.foundry', 'factory.json'), 'utf8')) as FactoryConfig;
-    assert.equal(config.repo, sh(repo, 'rev-parse', '--show-toplevel'));
+    // git spells the path its own way (forward slashes on Windows); it must be the same directory.
+    assert.ok(samePath(config.repo, sh(repo, 'rev-parse', '--show-toplevel')), config.repo);
+    assert.ok(samePath(config.repo, repo), config.repo);
 
     const again = await cli(['init', sub]);
     assert.equal(again.code, 2, 'init in a subdirectory finds the existing factory');
@@ -813,8 +820,10 @@ describe('CLI', () => {
   test('a second "foundry serve" on the same repository is refused', { timeout: 60_000 }, async () => {
     const repo = makeRepo();
     assert.equal((await cli(['init', repo])).code, 0);
+    // Started with an IPC channel, the way a desktop app runs the factory: "shutdown" stops it
+    // gracefully on every platform (on Windows there is no signal that could).
     const first: ChildProcess = spawn(process.execPath, ['--no-warnings', CLI, 'serve', repo, '--port', '0'], {
-      cwd: root, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: root, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     let stdout = '';
     first.stdout?.on('data', (c: Buffer) => { stdout += c.toString(); });
@@ -825,8 +834,9 @@ describe('CLI', () => {
       assert.equal(second.code, 1);
       assert.match(second.stderr, /already running on this repository \(process \d+/);
       assert.equal((await call(port, 'GET', '/api/factory')).status, 200, 'the first server is unaffected');
-      first.kill('SIGINT');
+      first.send('shutdown');
       assert.equal(await exited, 0);
+      assert.match(stdout, /Stopping: in-flight runs are aborted/);
       const store = new Store(join(repo, '.foundry', 'foundry.db'));
       try {
         assert.equal(store.engineLock(), null, 'a clean shutdown releases the repository');
@@ -864,8 +874,10 @@ describe('CLI', () => {
   });
 
   test('demo: three orders ship through first-pass, gate rework and review rework', { timeout: 120_000 }, async () => {
+    // Stopped with Ctrl+C's signal where that exists; a Windows child can only be asked over IPC.
     const child: ChildProcess = spawn(process.execPath, ['--no-warnings', CLI, 'demo', '--port', '0'], {
-      cwd: root, env: childEnv({ FOUNDRY_DEMO_DELAY_MS: '20' }), stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: root, env: childEnv({ FOUNDRY_DEMO_DELAY_MS: '20' }),
+      stdio: isWindows ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
     let stderr = '';
@@ -912,7 +924,8 @@ describe('CLI', () => {
       assert.equal(metrics.shipped, 3);
       assert.ok(Math.abs(metrics.firstPassYield - 1 / 3) < 1e-9);
 
-      child.kill('SIGINT');
+      if (isWindows) child.send('shutdown');
+      else child.kill('SIGINT');
       assert.equal(await exited, 0, stderr);
       assert.ok(!existsSync(repo), 'the demo repository is removed on exit');
     } finally {

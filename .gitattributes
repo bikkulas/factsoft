@@ -1,0 +1,7 @@
+# Source files are LF in the work tree on every platform (Git for Windows
+# would otherwise check them out with CRLF).
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.cmd text eol=crlf
+*.bat text eol=crlf

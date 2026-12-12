@@ -1,15 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   ConfigError, configPath, dbPath, defaultConfig, detectVerifyCommands, loadConfig, saveConfig, validateConfig,
 } from '../src/config.ts';
 import type { FactoryConfig } from '../src/types.ts';
+import { cleanup, tmpRoot } from './helpers.ts';
 
-function tmp(): string { return mkdtempSync(join(tmpdir(), 'foundry-config-')); }
+function tmp(): string { return tmpRoot('foundry-config-'); }
 
 function problems(fn: () => unknown): string[] {
   try { fn(); } catch (err) {
@@ -57,7 +57,7 @@ test('defaultConfig resolves relative paths and falls back to "main" outside git
     const c = defaultConfig(dir);
     assert.equal(c.repo, resolve(dir));
     assert.equal(c.baseBranch, 'main');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { cleanup(dir); }
 });
 
 test('defaultConfig picks up the current branch of a git repo', () => {
@@ -65,7 +65,7 @@ test('defaultConfig picks up the current branch of a git repo', () => {
   try {
     execFileSync('git', ['init', '-q', '-b', 'trunk', dir]);
     assert.equal(defaultConfig(dir).baseBranch, 'trunk');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { cleanup(dir); }
 });
 
 test('validateConfig returns a normalised copy without unknown keys', () => {
@@ -162,6 +162,12 @@ test('validateConfig: station problems', () => {
   assert.match(mutate((c) => { c.line[2].reworkTo = 'spec'; }), /only gate, review and human/);
   assert.match(mutate((c) => { c.line[0].runner = 'ghost'; }), /runner "ghost" is not defined/);
   assert.match(mutate((c) => { (c.line[3] as { commands: unknown }).commands = 'npm test'; }), /commands must be an array/);
+  assert.match(mutate((c) => { (c.line[3] as { env: unknown }).env = { 'BAD NAME': 'x' }; }), /env must be an object of variable names to strings/);
+  assert.match(mutate((c) => { (c.line[3] as { env: unknown }).env = { OK: 1 }; }), /env must be an object/);
+  assert.match(mutate((c) => { c.line[2].env = { A: 'b' }; }), /only gate stations may set env/);
+  const withEnv = base();
+  withEnv.line[3].env = { ELECTRON_RUN_AS_NODE: '1' };
+  assert.deepEqual(validateConfig(withEnv).line[3].env, { ELECTRON_RUN_AS_NODE: '1' });
   assert.match(mutate((c) => { c.line[3].commands = ['npm test', '']; }), /commands must be an array of non-empty strings/);
   assert.match(mutate((c) => { c.line[0].commands = ['rm -rf /']; }), /only gate stations may have commands/);
   assert.match(mutate((c) => { c.line[3].timeoutSec = 0; }), /timeoutSec/);
@@ -191,7 +197,7 @@ test('loadConfig: missing file, bad JSON, invalid content', () => {
     writeFileSync(configPath(dir), JSON.stringify({ concurrency: 'many' }));
     assert.throws(() => loadConfig(dir), (err: unknown) =>
       err instanceof ConfigError && err.message.includes('factory.json') && /concurrency/.test(err.message));
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { cleanup(dir); }
 });
 
 test('loadConfig fills defaults and pins repo to the directory', () => {
@@ -208,7 +214,7 @@ test('loadConfig fills defaults and pins repo to the directory', () => {
     assert.equal(c.baseBranch, 'develop');
     assert.equal(c.maxRework, 3);
     assert.equal(c.line.length, 6);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { cleanup(dir); }
 });
 
 test('saveConfig writes a file loadConfig reads back; refuses invalid configs', () => {
@@ -224,7 +230,7 @@ test('saveConfig writes a file loadConfig reads back; refuses invalid configs', 
     assert.deepEqual(loadConfig(dir), c);
     assert.throws(() => saveConfig({ ...c, concurrency: 0 }), ConfigError);
     assert.deepEqual(loadConfig(dir), c, 'a rejected save leaves the old file intact');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { cleanup(dir); }
 });
 
 test('detectVerifyCommands', () => {
@@ -245,7 +251,7 @@ test('detectVerifyCommands', () => {
     assert.deepEqual(detectVerifyCommands(dir), ['npm test', 'pytest', 'cargo test', 'go test ./...']);
     writeFileSync(join(dir, 'package.json'), '{ broken');
     assert.deepEqual(detectVerifyCommands(dir), ['pytest', 'cargo test', 'go test ./...']);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { cleanup(dir); }
 });
 
 test('detectVerifyCommands: pyproject.toml', () => {
@@ -253,5 +259,5 @@ test('detectVerifyCommands: pyproject.toml', () => {
   try {
     writeFileSync(join(dir, 'pyproject.toml'), '[project]\nname = "x"\n');
     assert.deepEqual(detectVerifyCommands(dir), ['pytest']);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { cleanup(dir); }
 });

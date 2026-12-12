@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.ts';
+import { cleanup, tmpRoot } from './helpers.ts';
 
 function mem(): Store { return new Store(':memory:'); }
 
@@ -246,7 +246,7 @@ test('metrics: counts, yield, rework rate, cycle time, station stats', () => {
 });
 
 test('file database: persists across reopen, WAL mode, two connections share state', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'foundry-store-'));
+  const dir = tmpRoot('foundry-store-');
   try {
     const path = join(dir, 'nested', '.foundry', 'foundry.db'); // parent dirs are created
     const server = new Store(path);
@@ -283,7 +283,7 @@ test('file database: persists across reopen, WAL mode, two connections share sta
     assert.ok(existsSync(`${path}-wal`), 'database is in WAL mode');
     reopened.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    cleanup(dir);
   }
 });
 
@@ -349,7 +349,7 @@ test('claimEngine: one live owner at a time; a dead owner is replaced', () => {
 });
 
 test('a database created before base_sha existed is migrated on open', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'foundry-store-mig-'));
+  const dir = tmpRoot('foundry-store-mig-');
   const file = join(dir, 'old.db');
   const s1 = new Store(file);
   const o = s1.createOrder('Old', 'x', 'build');
@@ -361,5 +361,5 @@ test('a database created before base_sha existed is migrated on open', () => {
   assert.equal(s2.getOrder(o.id)!.baseSha, null);
   assert.equal(s2.updateOrder(o.id, { baseSha: 'abc1234' }).baseSha, 'abc1234');
   s2.close();
-  rmSync(dir, { recursive: true, force: true });
+  cleanup(dir);
 });

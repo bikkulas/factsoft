@@ -1,32 +1,33 @@
 import { test, describe, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Engine, EngineError, parseVerdict, renderPrompt } from '../src/engine.ts';
 import { Store } from '../src/store.ts';
 import type {
   FactoryConfig, FactoryEvent, Runner, RunnerRequest, RunnerResult, StationConfig,
 } from '../src/types.ts';
+import { removePath } from '../src/platform.ts';
+import { cleanup, fileContainsCmd, fileExistsCmd, isolatedGitEnv, nodeCmd, sleepCmd, tmpRoot } from './helpers.ts';
 
 // ------------------------------------------------------------------ harness
 
-const root = mkdtempSync(join(tmpdir(), 'foundry-engine-'));
+const root = tmpRoot('foundry-engine-');
 const unhandled: unknown[] = [];
 const onUnhandled = (reason: unknown): void => { unhandled.push(reason); };
 
 before(() => { process.on('unhandledRejection', onUnhandled); });
 after(() => {
   process.off('unhandledRejection', onUnhandled);
-  rmSync(root, { recursive: true, force: true });
+  cleanup(root);
   assert.deepEqual(unhandled, [], 'no unhandled rejections during the engine tests');
 });
 
 function sh(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, {
     cwd, encoding: 'utf8',
-    env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+    env: isolatedGitEnv(),
   }).trim();
 }
 
@@ -37,6 +38,8 @@ function makeRepo(): string {
   sh(repo, 'config', 'user.name', 'Test User');
   sh(repo, 'config', 'user.email', 'test@example.com');
   sh(repo, 'config', 'commit.gpgsign', 'false');
+  // Byte-exact file assertions: no CRLF conversion on checkout (the Git for Windows default).
+  sh(repo, 'config', 'core.autocrlf', 'false');
   writeFileSync(join(repo, 'README.md'), '# sample\n');
   writeFileSync(join(repo, 'app.txt'), 'v1\n');
   sh(repo, 'add', '-A');
@@ -49,7 +52,7 @@ const BUILD: StationConfig = {
   id: 'build', kind: 'agent', writes: true,
   prompt: 'BUILD {{orderId}} {{title}}: {{request}}\nFEEDBACK[{{feedback}}]',
 };
-const VERIFY: StationConfig = { id: 'verify', kind: 'gate', commands: ['test -f feature.txt', 'grep -q good feature.txt'], reworkTo: 'build' };
+const VERIFY: StationConfig = { id: 'verify', kind: 'gate', commands: [fileExistsCmd('feature.txt'), fileContainsCmd('feature.txt', 'good')], reworkTo: 'build' };
 const REVIEW: StationConfig = { id: 'review', kind: 'review', prompt: 'REVIEW {{request}}\n{{diff}}', reworkTo: 'build' };
 const SHIP: StationConfig = { id: 'ship', kind: 'ship', shipMode: 'branch' };
 
@@ -262,7 +265,11 @@ describe('rework', () => {
       writeFeature(req, req.meta.attempt === 1 ? 'bad\n' : 'good\n');
       return `attempt ${req.meta.attempt}`;
     });
-    const gate: StationConfig = { ...VERIFY, commands: ['echo checking; grep -q good feature.txt || { echo "feature.txt is wrong" >&2; exit 3; }'] };
+    // stderr is written a moment after stdout, so the order the two pipes are read in cannot vary.
+    const gate: StationConfig = {
+      ...VERIFY,
+      commands: [nodeCmd("console.log('checking');if(!require('fs').readFileSync('feature.txt','utf8').includes('good'))setTimeout(()=>{console.error('feature.txt is wrong');process.exitCode=3},100)")],
+    };
     const { engine, store, events } = rig([BUILD, gate, SHIP], runner);
     engine.start();
     const { id } = engine.submit('Gate rework', 'make it good');
@@ -397,8 +404,19 @@ describe('rework', () => {
     assert.deepEqual(outcomes(store, id), ['build#1:error']);
   });
 
+  test('a gate passes its env to the commands, next to FOUNDRY_ORDER and FOUNDRY_STATION', async () => {
+    const check = nodeCmd("const e=process.env;console.log([e.GATE_FLAVOUR,e.FOUNDRY_ORDER,e.FOUNDRY_STATION].join('/'))");
+    const gate: StationConfig = { id: 'verify', kind: 'gate', commands: [check], env: { GATE_FLAVOUR: 'vanilla' } };
+    const { engine, store } = rig([BUILD, gate, SHIP], scripted(goodHandler));
+    engine.start();
+    const { id } = engine.submit('Gate env', 'x');
+    await engine.idle();
+    assert.equal(store.getOrder(id)!.status, 'shipped', store.getOrder(id)!.error ?? '');
+    assert.match(store.listRuns(id).find((r) => r.station === 'verify')!.output!, new RegExp(`vanilla/${id}/verify\\r?\\n\\[exit 0\\]`));
+  });
+
   test('a gate command that times out fails the gate', async () => {
-    const gate: StationConfig = { id: 'verify', kind: 'gate', commands: ['sleep 30'], timeoutSec: 1 };
+    const gate: StationConfig = { id: 'verify', kind: 'gate', commands: [sleepCmd(30)], timeoutSec: 1 };
     const { engine, store } = rig([BUILD, gate, SHIP], scripted(goodHandler));
     engine.start();
     const { id } = engine.submit('Slow gate', 'x');
@@ -518,7 +536,7 @@ describe('cancel and retry', () => {
   });
 
   test('cancel kills a running gate command', async () => {
-    const gate: StationConfig = { id: 'verify', kind: 'gate', commands: ['sleep 30'] };
+    const gate: StationConfig = { id: 'verify', kind: 'gate', commands: [sleepCmd(30)] };
     const { engine, store } = rig([BUILD, gate, SHIP], scripted(goodHandler));
     engine.start();
     const { id } = engine.submit('Cancel in gate', 'x');
@@ -637,7 +655,7 @@ describe('durability', () => {
     const dangling = store1.startRun(id, 'build');
     const workspace = store1.getOrder(id)!.workspace!;
     store1.close();
-    rmSync(workspace, { recursive: true, force: true });
+    removePath(workspace);
 
     const store2 = new Store(dbFile);
     assert.equal(store2.getOrder(id)!.status, 'running');
@@ -658,7 +676,6 @@ describe('durability', () => {
     assert.equal(recovered[0].data.station, 'build');
     assert.ok(second.events.some((e) => e.type === 'station.log' && /recreated/.test(String(e.data.line))));
     assert.equal(sh(repo, 'show', `${order.commit}:feature.txt`), 'good');
-    rmSync(dbFile, { force: true });
   });
 
   test('recovery re-attaches to an order branch that already has commits', async () => {
@@ -671,7 +688,7 @@ describe('durability', () => {
     writeFileSync(join(ws, 'feature.txt'), 'good\n');
     sh(ws, 'add', '-A');
     sh(ws, 'commit', '--quiet', '-m', 'wip');
-    rmSync(ws, { recursive: true, force: true });
+    removePath(ws);
     store.updateOrder(order.id, { status: 'running', station: 'verify', workspace: ws });
     store.startRun(order.id, 'verify');
 
@@ -920,9 +937,13 @@ describe('ship', () => {
 
 const MERGE_SHIP: StationConfig = { id: 'ship', kind: 'ship', shipMode: 'merge' };
 
-function installHook(repo: string, name: string, script: string): void {
+// A git hook that just takes `seconds`. Git runs hooks with its own sh on
+// every platform (Git for Windows bundles one), so the hook is an sh script;
+// the waiting is done by Node, because `sleep` need not be on PATH there.
+function installHook(repo: string, name: string, seconds: number): void {
   const file = join(repo, '.git', 'hooks', name);
-  writeFileSync(file, `#!/bin/sh\n${script}\n`);
+  const node = process.execPath.replace(/\\/g, '/');
+  writeFileSync(file, `#!/bin/sh\n"${node}" -e "setTimeout(() => {}, ${seconds * 1000})"\n`);
   chmodSync(file, 0o755);
 }
 
@@ -969,7 +990,7 @@ describe('merge-mode ship is re-runnable', () => {
   for (const how of ['stop', 'cancel'] as const) {
     test(`${how}() while the merge is in flight: the order is recorded as shipped`, async () => {
       const { engine, store, repo, events } = rig([BUILD, MERGE_SHIP], scripted(goodHandler));
-      installHook(repo, 'post-merge', 'sleep 1');   // holds the merge open after main has the work
+      installHook(repo, 'post-merge', 1);   // holds the merge open after main has the work
       engine.start();
       const { id } = engine.submit('Interrupted merge', 'x');
       await waitUntil('the merge to land on main', () => existsSync(join(repo, 'feature.txt')));
@@ -997,7 +1018,7 @@ describe('merge-mode ship is re-runnable', () => {
       writeFileSync(join(req.cwd, `${req.meta.orderId}.txt`), 'good\n');
       return 'built';
     }));
-    installHook(repo, 'post-merge', 'sleep 1');
+    installHook(repo, 'post-merge', 1);
     engine.start();
     const a = engine.submit('First in the queue', 'x');
     const b = engine.submit('Cancelled in the queue', 'y');
@@ -1030,7 +1051,7 @@ describe('concurrent merge-mode ships', () => {
     writeFileSync(join(repo, 'other.txt'), 'meanwhile\n');
     sh(repo, 'add', '-A');
     sh(repo, 'commit', '--quiet', '-m', 'meanwhile on main');
-    installHook(repo, 'pre-merge-commit', 'sleep 0.5');
+    installHook(repo, 'pre-merge-commit', 0.5);
     engine.decide(a.id, true);
     engine.decide(b.id, true);
     await engine.idle();
@@ -1095,7 +1116,6 @@ describe('one engine per database', () => {
     await second.engine.stop();
     store1.close();
     store2.close();
-    rmSync(dbFile, { force: true });
   });
 
   test('the lock of a process that died is taken over', async () => {

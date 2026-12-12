@@ -1,7 +1,6 @@
 // foundry — command line entry: init | serve | submit | status | demo.
 
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +10,7 @@ import {
 import { DEMO_ORDERS, createDemoRepo } from './demo.ts';
 import { Engine } from './engine.ts';
 import { addExclude, branchExists, repoRoot } from './git.ts';
+import { canonicalPath, isWindows, removePath, resolveCommand, samePath } from './platform.ts';
 import { DEFAULT_HOST, DEFAULT_PORT, createServer } from './server.ts';
 import { Store } from './store.ts';
 import type { FactoryConfig, FactoryEvent, Metrics, WorkOrder } from './types.ts';
@@ -100,19 +100,24 @@ function urlFor(host: string, port: number): string {
  */
 async function requireRepo(dir: string): Promise<string> {
   if (!existsSync(dir)) throw new UsageError(`no such directory: ${dir}`);
+  requireGit();
   const root = await repoRoot(dir);
   if (root === null) throw new UsageError(`${dir} is not a git repository (run "git init" and make a first commit)`);
-  // Keep the path as the user gave it when it already is the top level (git reports it symlink-resolved).
-  return realpathSync(dir) === realpathSync(root) ? dir : root;
+  // Keep the path as the user gave it when it already is the top level (git reports it
+  // symlink-resolved, and on Windows with forward slashes and long names).
+  return samePath(dir, root) ? dir : root;
 }
 
-function onPath(program: string): boolean {
-  try {
-    execFileSync(program, ['--version'], { stdio: 'ignore', timeout: 15_000 });
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code !== 'ENOENT';
+/** Foundry drives git as a program; say so plainly when it is not installed (common on a fresh Windows machine). */
+function requireGit(): void {
+  if (!onPath('git')) {
+    throw new UsageError(`git was not found on PATH — install Git${isWindows ? ' for Windows (https://git-scm.com/download/win)' : ''} and try again`);
   }
+}
+
+/** True if the program can be started by name (PATH; on Windows PATH x PATHEXT, so claude.cmd counts). */
+function onPath(program: string): boolean {
+  return resolveCommand(program) !== null;
 }
 
 // ------------------------------------------------------------------- init
@@ -224,17 +229,39 @@ function describeEvent(ev: FactoryEvent): string | null {
   }
 }
 
-/** Resolves on the first SIGINT/SIGTERM; a second signal exits immediately. */
+/**
+ * Resolves when the process is asked to stop; a second signal exits
+ * immediately. Ways to ask:
+ * - SIGINT (Ctrl+C, on every platform) and SIGTERM (POSIX; Windows has no
+ *   such signal — terminating a process there gives it no chance to clean up);
+ * - on Windows also SIGBREAK (Ctrl+Break) and SIGHUP (the console window was
+ *   closed; Windows allows a few seconds before it kills the process);
+ * - a parent that started this process with an IPC channel (a desktop app)
+ *   sends the message "shutdown" or just disconnects. This is the only
+ *   graceful way to stop a child process on Windows.
+ */
 function untilSignal(): Promise<string> {
   return new Promise((done) => {
     let seen = false;
-    const handler = (signal: string): void => {
-      if (seen) process.exit(130);
+    const stop = (why: string, force: boolean): void => {
+      if (seen) {
+        if (force) process.exit(130);
+        return;
+      }
       seen = true;
-      done(signal);
+      done(why);
     };
-    process.on('SIGINT', handler);
-    process.on('SIGTERM', handler);
+    const signals: NodeJS.Signals[] = isWindows ? ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP'] : ['SIGINT', 'SIGTERM'];
+    for (const signal of signals) process.on(signal, () => stop(signal, true));
+    if (typeof process.send === 'function') {
+      process.on('message', (message: unknown) => {
+        const type = typeof message === 'string' ? message : (message as { type?: unknown } | null)?.type;
+        if (type === 'shutdown') stop('shutdown', false);
+      });
+      process.on('disconnect', () => stop('disconnect', false));
+      // The channel alone must not keep a stopped factory's process alive.
+      process.channel?.unref();
+    }
   });
 }
 
@@ -284,8 +311,10 @@ async function cmdDemo(argv: string[]): Promise<number> {
   const port = portArg(p);
   const host = str(p.flags, 'host');
   const keep = p.flags.has('keep');
-  // realpath: git reports worktree paths resolved (macOS tmpdir is a symlink).
-  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'foundry-demo-')));
+  requireGit();
+  // Canonical: git reports worktree paths resolved (macOS tmpdir is a symlink,
+  // a Windows one may be an 8.3 short name).
+  const repo = canonicalPath(mkdtempSync(join(tmpdir(), 'foundry-demo-')));
   const cleanup = (): void => {
     if (keep) {
       out(`Kept the demo repository: ${repo}`);
@@ -293,7 +322,7 @@ async function cmdDemo(argv: string[]): Promise<number> {
       return;
     }
     try {
-      rmSync(repo, { recursive: true, force: true, maxRetries: 3 });
+      removePath(repo);   // every Store on it is closed by now; Windows cannot delete an open database
     } catch (err) {
       out(`Could not remove ${repo}: ${(err as Error).message}`);
     }
@@ -507,13 +536,14 @@ export async function main(argv: string[]): Promise<number> {
 }
 
 const isEntry = process.argv[1] !== undefined
-  && realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  && samePath(resolve(process.argv[1]), fileURLToPath(import.meta.url));
 
 if (isEntry) {
   // `foundry status | head` closes the pipe early; that is not an error, and a
   // server must not die because whatever was reading its log went away.
+  // (Windows reports a closed pipe as EPIPE or EOF, depending on how it was closed.)
   const ignoreEpipe = (err: NodeJS.ErrnoException): void => {
-    if (err.code !== 'EPIPE') throw err;
+    if (err.code !== 'EPIPE' && !(isWindows && err.code === 'EOF')) throw err;
   };
   process.stdout.on('error', ignoreEpipe);
   process.stderr.on('error', ignoreEpipe);

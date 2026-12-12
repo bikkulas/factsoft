@@ -179,6 +179,13 @@ function parseEventId(raw: string | null | undefined): number | undefined {
   return Number(raw.trim());
 }
 
+// Windows resolves more names to a file than the one spelled out: `a.js.` and
+// `a.js ` (trailing dots/spaces are dropped), `a.js::$DATA` and `C:x` (streams,
+// drives), `nul`/`con`/`com1` (devices, with any extension) and 8.3 short
+// names (`INDEX~1.HTM`). None of them is a way to ask for a dashboard file,
+// so they are refused on every platform.
+const WINDOWS_ODD_SEGMENT = /[:*?"<>|]|[. ]$|~\d|^(con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)(\.|$)/i;
+
 export function createServer(engine: Engine, opts: ServerOptions = {}): FoundryServer {
   const host = opts.host && opts.host.trim() ? opts.host.trim() : DEFAULT_HOST;
   const port = opts.port ?? DEFAULT_PORT;
@@ -296,8 +303,9 @@ export function createServer(engine: Engine, opts: ServerOptions = {}): FoundryS
       throw new HttpError(400, 'malformed path');
     }
     if (decoded.includes('\0') || decoded.includes('\\')) throw new HttpError(400, 'malformed path');
-    if (decoded.split('/').some((part) => part === '..' || (part.startsWith('.') && part.length > 1))) {
-      throw new HttpError(404, 'not found');    // no traversal, no dotfiles
+    if (decoded.split('/').some((part) => part === '..' || (part.startsWith('.') && part.length > 1)
+      || WINDOWS_ODD_SEGMENT.test(part))) {
+      throw new HttpError(404, 'not found');    // no traversal, no dotfiles, no Windows aliases
     }
     const rel = decoded === '/' || decoded === '' ? 'index.html' : decoded.replace(/^\/+/, '');
     const file = normalize(join(webDir, rel));

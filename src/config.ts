@@ -1,13 +1,15 @@
 // Factory configuration: the line is data. Lives at <repo>/.foundry/factory.json.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, join, resolve } from 'node:path';
+import { replaceFile } from './platform.ts';
 import type { FactoryConfig, RunnerConfig, StationConfig, StationKind } from './types.ts';
 
 const KINDS: readonly StationKind[] = ['agent', 'gate', 'review', 'human', 'ship'];
 const RUNNER_TYPES: ReadonlyArray<RunnerConfig['type']> = ['claude-code', 'command', 'mock'];
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_CONCURRENCY = 64;
 const MAX_REWORK = 100;
 const MAX_TIMEOUT_SEC = 24 * 60 * 60;
@@ -262,6 +264,13 @@ function validateStation(
     } else out.commands = [...(raw.commands as string[])];
   }
   if (kind === 'gate' && out.commands === undefined && raw.commands === undefined) out.commands = [];
+  if (raw.env !== undefined) {
+    if (!isObject(raw.env) || Object.entries(raw.env).some(([k, v]) => !ENV_NAME_RE.test(k) || typeof v !== 'string' || v.includes('\0'))) {
+      problems.push(`${where}: env must be an object of variable names to strings`);
+    } else if (kind !== 'gate') {
+      problems.push(`${where}: only gate stations may set env`);
+    } else out.env = { ...(raw.env as Record<string, string>) };
+  }
   if (raw.timeoutSec !== undefined) {
     if (typeof raw.timeoutSec !== 'number' || !Number.isFinite(raw.timeoutSec)
       || raw.timeoutSec <= 0 || raw.timeoutSec > MAX_TIMEOUT_SEC) {
@@ -404,6 +413,6 @@ export function saveConfig(config: FactoryConfig): string {
   mkdirSync(foundryDir(valid.repo), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(valid, null, 2)}\n`);
-  renameSync(tmp, file);
+  replaceFile(tmp, file);
   return file;
 }

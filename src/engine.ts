@@ -18,7 +18,8 @@ import {
   mergeBase, mergeIntoBase, orderDiff, orderDiffSync, removeWorktree,
 } from './git.ts';
 import type { OrderDiffTarget } from './git.ts';
-import { createRunner, runProcess } from './runners.ts';
+import { pidAlive } from './platform.ts';
+import { createRunner, runShell } from './runners.ts';
 import type { EngineLock, Store } from './store.ts';
 import type {
   FactoryConfig, FactoryEvent, Runner, RunOutcome, StationConfig, StationRun, WorkOrder,
@@ -118,15 +119,6 @@ function errorMessage(err: unknown): string {
 // Engines started in this process, by lock token: a lock held by our own pid
 // is live only if its engine is still running here.
 const liveEngines = new Set<string>();
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';   // exists, just not ours to signal
-  }
-}
 
 function lockIsLive(holder: EngineLock): boolean {
   if (holder.pid === process.pid) return liveEngines.has(holder.token);
@@ -785,9 +777,9 @@ export class Engine extends EventEmitter {
     for (const command of commands) {
       if (job.controller.signal.aborted) break;
       this.event(order.id, 'station.log', { station: station.id, line: `$ ${command}`.slice(0, LOG_LINE_CAP) });
-      const r = await runProcess('sh', ['-c', command], {
+      const r = await runShell(command, {
         cwd: workspace,
-        env: { ...process.env, FOUNDRY_ORDER: order.id, FOUNDRY_STATION: station.id },
+        env: { ...process.env, ...station.env, FOUNDRY_ORDER: order.id, FOUNDRY_STATION: station.id },
         signal: job.controller.signal, timeoutSec, maxOutputBytes: GATE_OUTPUT_CAP,
       });
       const body = r.combined.endsWith('\n') || r.combined === '' ? r.combined : `${r.combined}\n`;

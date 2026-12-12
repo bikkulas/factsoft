@@ -12,11 +12,13 @@
   },
   "scripts": {
     "test": "node --no-warnings --test test/*.test.ts",
+    "test:ci": "node --no-warnings --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/ci-reporter.mjs --test-reporter-destination=test-failures.jsonl test/*.test.ts",
     "typecheck": "tsc --noEmit -p .",
     "demo": "node --no-warnings src/cli.ts demo",
     "serve": "node --no-warnings src/cli.ts serve"
   },
   "devDependencies": {
-    "@types/node": "^22.20.8"
+    "@types/node": "^22.20.8",
+    "typescript": "~6.0.2"
   }
 }

@@ -10,13 +10,28 @@ if (major < 22 || (major === 22 && minor < 18)) {
 }
 
 const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
-const child = spawn(process.execPath, ['--no-warnings', cli, ...process.argv.slice(2)], { stdio: 'inherit' });
+// A parent that talks to this process over IPC (a desktop app asking for a
+// graceful "shutdown") is really talking to the CLI: pass the channel on.
+const hasIpc = typeof process.send === 'function';
+const child = spawn(process.execPath, ['--no-warnings', cli, ...process.argv.slice(2)], {
+  stdio: hasIpc ? ['inherit', 'inherit', 'inherit', 'ipc'] : 'inherit',
+});
+if (hasIpc) {
+  process.on('message', (message) => { if (child.connected) child.send(message); });
+  process.on('disconnect', () => { if (child.connected) child.disconnect(); });
+  child.on('message', (message) => { if (process.connected) process.send(message); });
+}
 
-// Ctrl+C reaches the child through the terminal's process group; signals sent
-// to this pid alone are passed on. Either way the child decides when to exit.
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+// POSIX: Ctrl+C reaches the child through the terminal's process group;
+// signals sent to this pid alone are passed on. Windows: Ctrl+C, Ctrl+Break
+// and closing the console reach every process attached to the console, and
+// "forwarding" would terminate the child outright (there are no signals to
+// deliver), so the shim only has to stay alive. Either way the child decides
+// when to exit.
+const windows = process.platform === 'win32';
+for (const signal of windows ? ['SIGINT', 'SIGBREAK', 'SIGHUP'] : ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(signal, () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+    if (!windows && child.exitCode === null && child.signalCode === null) child.kill(signal);
   });
 }
 child.on('error', (err) => {

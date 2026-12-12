@@ -13,8 +13,10 @@ export interface StationConfig {
   prompt?: string;
   writes?: boolean;           // agent may modify the workspace (default false)
   runner?: string;            // runner name override; default factory.runner
-  // gate: shell commands run in the workspace; all must exit 0
+  // gate: shell commands run in the workspace (sh -c on POSIX, cmd.exe /c on
+  // Windows); all must exit 0
   commands?: string[];
+  env?: Record<string, string>;   // gate: extra environment variables for its commands
   timeoutSec?: number;        // per command / per agent run (default 900)
   // gate + review: on failure, send the order back to this station with feedback
   reworkTo?: string;
@@ -26,7 +28,7 @@ export interface StationConfig {
 export interface RunnerConfig {
   type: 'claude-code' | 'command' | 'mock';
   model?: string;             // claude-code
-  command?: string;           // command runner: shell command; prompt on stdin, answer on stdout
+  command?: string;           // command runner: shell command (sh / cmd.exe); prompt on stdin, answer on stdout
   maxTurns?: number;          // claude-code
   script?: string;            // mock: path to a JS module (see DESIGN.md)
 }
