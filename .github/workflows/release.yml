@@ -1,0 +1,162 @@
+name: Release
+
+# Builds the Windows installer of the desktop app, tests the real thing on a
+# real Windows machine, and publishes it:
+# - pushing a tag "v1.2.3" builds version 1.2.3 and attaches
+#   Foundry-Setup-1.2.3.exe to the GitHub Release of that tag;
+# - a manual run builds and tests only, unless a tag is typed in.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Publish a GitHub Release with this tag (for example v0.1.0). Empty: build and test only.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write   # create the release and upload the installer (built-in GITHUB_TOKEN)
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-installer:
+    name: Windows installer
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+
+      - name: Git identity for the tests
+        run: |
+          git config --global user.name "Foundry CI"
+          git config --global user.email "ci@foundry.invalid"
+          git config --global init.defaultBranch main
+          git --version
+
+      - name: Version
+        id: version
+        run: node scripts/release-version.mjs
+
+      - name: Install (core)
+        run: npm ci
+
+      - name: Typecheck
+        id: typecheck
+        run: node scripts/ci-run.mjs typecheck.log npm run typecheck
+
+      - name: Test
+        id: test
+        run: node scripts/ci-run.mjs test.log npm run test:ci
+
+      - name: Report core failures as annotations
+        if: failure() && (steps.typecheck.outcome == 'failure' || steps.test.outcome == 'failure')
+        run: node scripts/ci-annotate.mjs "release windows" --failures test-failures.jsonl --log typecheck.log --log test.log
+
+      - name: Install (desktop)
+        id: desktop_install
+        run: node scripts/ci-run.mjs desktop-install.log npm --prefix desktop ci
+
+      - name: Typecheck (desktop)
+        id: desktop_typecheck
+        run: node scripts/ci-run.mjs desktop-typecheck.log npm --prefix desktop run typecheck
+
+      # electron-builder: NSIS installer for x64, unsigned (there is no certificate).
+      - name: Build the installer
+        id: build
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: node scripts/ci-run.mjs desktop-build.log npm --prefix desktop run dist
+
+      - name: Report desktop build failures as annotations
+        if: failure() && (steps.desktop_install.outcome == 'failure' || steps.desktop_typecheck.outcome == 'failure' || steps.build.outcome == 'failure')
+        run: node scripts/ci-annotate.mjs "release windows desktop" --log desktop-install.log --log desktop-typecheck.log --log desktop-build.log
+
+      - name: Check the installer file
+        id: installer
+        run: |
+          $file = "desktop/dist/Foundry-Setup-${{ steps.version.outputs.version }}.exe"
+          if (-not (Test-Path $file)) {
+            $found = (Get-ChildItem desktop/dist -File -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', '
+            Write-Output "::error title=Installer missing::$file was not built. desktop/dist holds: $found"
+            exit 1
+          }
+          "file=$file" >> $env:GITHUB_OUTPUT
+          Get-Item $file | Format-List Name, Length
+          (Get-FileHash $file -Algorithm SHA256).Hash
+
+      # The app tests itself: starts, runs the demo factory to three shipped
+      # orders, checks the dashboard, and exits. First straight from the build
+      # output, then installed the way a user installs it.
+      - name: Smoke test (packaged app)
+        run: node desktop/scripts/smoke.mjs --app desktop/dist/win-unpacked/Foundry.exe --out smoke-out/unpacked --label "packaged app"
+
+      - name: Install it (silent, per user)
+        id: install
+        run: node desktop/scripts/install-check.mjs "${{ steps.installer.outputs.file }}"
+
+      - name: Smoke test (installed app)
+        run: node desktop/scripts/smoke.mjs --app "${{ steps.install.outputs.exe }}" --out smoke-out/installed --label "installed app"
+
+      - name: Upload the installer
+        if: ${{ !cancelled() && steps.installer.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Foundry-Setup-${{ steps.version.outputs.version }}
+          path: ${{ steps.installer.outputs.file }}
+          if-no-files-found: error
+
+      - name: Upload logs and smoke test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-logs
+          path: |
+            *.log
+            test-failures.jsonl
+            smoke-out/**/smoke-result.json
+            smoke-out/**/*.png
+            smoke-out/**/main.log
+          if-no-files-found: ignore
+
+      # Only after every check above passed.
+      - name: Publish the GitHub Release
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          INSTALLER: ${{ steps.installer.outputs.file }}
+        run: |
+          $notes = @"
+          **Foundry $env:VERSION for Windows** (64-bit, Windows 10 and 11)
+
+          1. Download **Foundry-Setup-$env:VERSION.exe** below and double-click it. It installs for your user only (no administrator rights) and starts Foundry.
+          2. The installer is not code-signed, so Windows may show "Windows protected your PC". Choose **More info**, then **Run anyway**.
+          3. "Try the demo" needs only [Git for Windows](https://git-scm.com/download/win). To work on your own repositories, also install [Claude Code](https://claude.com/claude-code) and sign in.
+          "@
+          $notes | Set-Content -Path release-notes.md -Encoding utf8
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG $env:INSTALLER --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $env:TAG $env:INSTALLER --title "Foundry $env:VERSION" --notes-file release-notes.md --target $env:GITHUB_SHA --repo $env:GITHUB_REPOSITORY
+          }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::error title=Release not published::gh exited with code $LASTEXITCODE while publishing $env:TAG"
+            exit 1
+          }
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json url,assets --jq '.url, (.assets[] | .name + "  " + .url)'

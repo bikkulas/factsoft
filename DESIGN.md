@@ -22,7 +22,12 @@ The thing that makes a factory (vs. one agent in a terminal) is:
 Node >= 22.18, TypeScript run directly (type stripping; erasable syntax only),
 **zero npm dependencies**. `node:sqlite`, `node:http`, `node:child_process`,
 `node:test`. Imports use explicit `.ts` extensions. Frontend is static
-vanilla HTML/CSS/JS in `web/` (no build step).
+vanilla HTML/CSS/JS in `web/` (no build step). `typescript` and `@types/node`
+are development dependencies (typecheck only).
+
+Platforms: Linux, macOS and Windows (native: no WSL, no Git Bash). Everything
+platform-specific is decided in `src/platform.ts`; other modules call it
+(or ask its `isWindows`) and never read `process.platform` themselves.
 
 ## Files and owners
 
@@ -32,14 +37,18 @@ vanilla HTML/CSS/JS in `web/` (no build step).
 | `src/config.ts` | `defaultConfig(repo)`, `loadConfig(dir)`, `validateConfig(obj)`; config lives at `<repo>/.foundry/factory.json` |
 | `src/store.ts` | `Store` class over SQLite at `<repo>/.foundry/foundry.db` |
 | `src/git.ts` | worktree create/remove, diff, commit, merge helpers (execFile, never shell) |
-| `src/runners.ts` | `createRunner(cfg, factoryDir)`: claude-code, command, mock |
+| `src/platform.ts` | The Windows/POSIX seam: shell for command lines, program lookup (PATH x PATHEXT) and batch-file spawning, process-tree kill, pid liveness, path comparison, retried removal/rename, git long-path environment |
+| `src/runners.ts` | `createRunner(cfg, factoryDir)`: claude-code, command, mock; `runProcess` / `runShell` |
 | `src/engine.ts` | `Engine`: scheduler + station execution + rework + resume |
 | `src/server.ts` | `createServer(engine, opts)`: REST + SSE + static `web/` |
 | `src/cli.ts` | `foundry init|serve|submit|status|demo` |
 | `src/demo.ts` | builds a throwaway sample repo + mock script for the demo |
 | `bin/foundry.mjs` | shim: spawns `node --no-warnings src/cli.ts` |
 | `web/index.html`, `web/app.js`, `web/style.css` | dashboard |
-| `test/*.test.ts` | node:test suites |
+| `test/*.test.ts` | node:test suites; `test/helpers.ts` holds the cross-platform fixtures |
+| `scripts/ci-*.mjs`, `.github/workflows/ci.yml` | CI on ubuntu-latest + windows-latest; failing tests become `::error::` annotations |
+| `desktop/` | The Windows desktop app: an Electron shell around the same core and dashboard (see Desktop app) |
+| `scripts/release-version.mjs`, `.github/workflows/release.yml` | Builds, smoke-tests and publishes the Windows installer |
 
 ## Store API (`src/store.ts`)
 
@@ -101,8 +110,10 @@ class Engine extends EventEmitter {       // emits 'event' (FactoryEvent) for ev
   `error` → order `failed` (with `error`). Empty workspace diff after a
   `writes` station is a `fail` (nothing was built) and counts as rework to
   itself.
-- **gate**: run each command with `sh -c` in the workspace, capture combined
-  output (cap 200 KB, keep tail), timeout → fail. All exit 0 → pass.
+- **gate**: run each command through the platform shell (`runShell`: `sh -c`,
+  or `cmd.exe /d /s /c` on Windows) in the workspace, with the station's
+  optional `env` added to the environment; capture combined output (cap
+  200 KB, keep tail), timeout → fail. All exit 0 → pass.
 - **review**: runner with `writes:false`. Verdict parsing: the last line
   matching `/^VERDICT:\s*(PASS|FAIL)\b/im` decides; no verdict line → `fail`
   with summary "reviewer gave no verdict".
@@ -165,14 +176,74 @@ A `human` approval station is not in the default line; README shows how to add o
   text and tool-use names to `onLog`; final `result` message gives `result`
   text and `total_cost_usd`. Non-zero exit or `is_error` → throw.
   Check `claude --help` in this environment for the exact flags before coding.
-- **command**: `sh -c <command>` with prompt on stdin, stdout is the text.
+  On Windows `claude` is resolved through PATH x PATHEXT (never the
+  workspace): `claude.exe` is spawned directly, the npm shim `claude.cmd`
+  through `cmd.exe` (see Platform layer).
+- **command**: the command line through the platform shell (`runShell`) with
+  prompt on stdin, stdout is the text.
   Env gets `FOUNDRY_ORDER`, `FOUNDRY_STATION`, `FOUNDRY_WRITES`.
 - **mock**: `script` is a JS module path (relative to the factory dir)
   default-exporting `async (req) => string | {text, costUsd}`; it may write
   files in `req.cwd`. Without a script, returns a canned answer per kind
   (review → "VERDICT: PASS").
-- All runners honour `signal` and `timeoutSec` (kill process group: spawn
-  with `detached:true`, `process.kill(-pid)`).
+- All runners honour `signal` and `timeoutSec` and kill the whole process
+  tree (`killProcessTree`, see Platform layer).
+
+## Platform layer (`src/platform.ts`)
+
+The decision functions take the platform as a parameter, so the Windows rules
+are unit-tested on every machine (`test/platform.test.ts`); CI runs the real
+thing on `windows-latest`.
+
+- **Shell** — `shellSpawn(command)`: POSIX `sh -c <command>`; Windows
+  `%ComSpec% /d /s /c "<command>"` spawned with `windowsVerbatimArguments`.
+  `/s` makes cmd strip exactly the outer quotes, so the operator's own quoting
+  (`"C:\Program Files\x.exe" "a b"`) reaches the program intact; `/d` skips
+  registry AutoRun. Commands are operator config in the platform's own shell
+  syntax; Foundry does not translate between shells.
+- **Program lookup** — `resolveCommand(name)`: POSIX PATH; Windows PATH x
+  PATHEXT (an extension-less file is not a program there, so npm's `claude`
+  sh script is skipped in favour of `claude.cmd`). The current directory and
+  relative PATH entries are never searched: runs start in a workspace an
+  agent may have written to. Environment names are matched case-insensitively
+  on Windows (`Path`).
+- **Starting a program** — `commandSpawn(file, args)`: direct spawn (argument
+  array, no shell) except for Windows `.cmd`/`.bat`, which CreateProcess
+  cannot run and Node refuses without a shell (CVE-2024-27980). Those run as
+  `cmd.exe /d /s /v:off /c ""file" "arg" …"` with every argument
+  double-quoted by us (trailing backslashes doubled). Inside quotes cmd only
+  interprets `"`, `%VAR%` and `!VAR!`, and a batch file re-expands its
+  arguments (`%*`), so a value containing `"`, `%`, `!` or a control
+  character is refused with an error instead of escaped by guesswork. Prompts
+  never go on a command line.
+- **Killing** — `killProcessTree(child, signal)`: POSIX children are spawned
+  `detached` (own process group) and the group is signalled (SIGTERM, SIGKILL
+  after 2 s, give up on the pipes 2 s later). Windows children are *not*
+  detached (a detached child has no console and each console program under it
+  would open its own window); the tree is terminated with
+  `taskkill /pid N /T /F` at once — there is no signal a console program
+  could handle — and a child that has already exited is never targeted (pid
+  reuse).
+- **Engine lock** — `pidAlive(pid)` is `process.kill(pid, 0)`: on Windows
+  libuv opens the process and checks that it has not exited, so the answer
+  means the same as on POSIX (ESRCH → dead, EPERM → alive). Pids are recycled
+  faster on Windows; the 10-minute heartbeat staleness rule covers a recycled pid.
+- **Paths** — `canonicalPath` / `samePath` (`realpath.native`: symlinks, 8.3
+  short names, letter case; compared case-insensitively on Windows) wherever a
+  path from git (`C:/Users/…`) is compared with one from Node. Paths handed to
+  git are passed as separate arguments and need no conversion.
+- **Locked files** — `removePath` retries for ~1 s on Windows (worktree
+  removal, demo cleanup, scratch index); `replaceFile` retries the atomic
+  config rename. Every `Store` is closed before its directory is removed:
+  an open SQLite file cannot be deleted there.
+- **Long paths** — `gitPlatformEnv` adds `core.longpaths=true` through
+  `GIT_CONFIG_COUNT/KEY/VALUE` to every git call and to the environment of
+  gates and runners; the user's git config is not modified.
+- **Line endings** — Foundry never sets `core.autocrlf` on a user's
+  repository; diffs come from git's index, which is normalised. The demo
+  repository and the test repositories set `core.autocrlf=false` so their
+  byte-exact content does not depend on the machine's git defaults; the
+  repository's `.gitattributes` pins its own files to LF.
 
 ## HTTP API (`src/server.ts`)
 
@@ -198,7 +269,7 @@ limited to the newest 5000 events; a subscriber whose unsent backlog exceeds
 | POST | `/api/orders/:id/decision` | `{approve, note?}` → `WorkOrder` |
 | GET | `/api/events?after=<id>` | `FactoryEvent[]` |
 | GET | `/api/stream` | SSE; each message `data: <FactoryEvent JSON>`; honours `Last-Event-ID` |
-| GET | `/*` | static files from `web/` (no path traversal) |
+| GET | `/*` | static files from `web/` (no path traversal; also refuses the names Windows aliases to other files: `:` streams and drives, trailing dots/spaces, device names, 8.3 short names) |
 
 `createServer(engine, {port, host}) → {listen(): Promise<{port}>, close(): Promise<void>}`.
 
@@ -237,6 +308,15 @@ addition to in-process `submit()`. `repo` resolves to the git top level, so
 commands work from any subdirectory. Only one engine may own a store: a second
 `foundry serve` on the same repository exits with an error.
 
+Stopping `serve` / `demo`: SIGINT or SIGTERM; on Windows SIGINT (Ctrl+C),
+SIGBREAK and SIGHUP (console closed) — there is no SIGTERM, and a process
+killed from outside gets no chance to clean up. A parent that spawned the CLI
+with an IPC channel sends `"shutdown"` (or `{type: "shutdown"}`), or
+disconnects: the graceful stop for a desktop shell on every platform.
+`bin/foundry.mjs` passes the channel through and, on Windows, does not
+forward console signals (the child receives them itself; forwarding would
+terminate it).
+
 ## Demo (`src/demo.ts`)
 
 Creates a temp git repo with a tiny JS library (`src/slug.js`,
@@ -251,6 +331,91 @@ behaviour, keyed on order title, so the demo shows every path:
 
 Mock runs sleep ~600–1500 ms so the board visibly moves.
 
+The demo must work inside a packaged desktop app, where neither `node` nor
+`npm` is on PATH: the mock script is loaded in-process, and the verify gate is
+`"<process.execPath>" --test` (what the sample's `npm test` runs), with
+`ELECTRON_RUN_AS_NODE=1` in the gate's `env` when the host is Electron
+(`nodeRunEnv`). The sample repository sets `core.autocrlf=false`.
+
+## Desktop app (`desktop/`)
+
+An Electron shell (Electron 45, bundled Node 24, which has `node:sqlite`), in
+its own package so the core keeps zero runtime dependencies. `web/` is shared
+with the browser mode and is not changed for the app.
+
+| File | Responsibility |
+|---|---|
+| `src/main.ts` | Main process: window, menu, IPC, factory lifecycle |
+| `src/factories.ts` | `inspectRepo`, `initRepo`, `openFactory`, `startDemo` on the core (no Electron) |
+| `src/prereqs.ts` | Looks for git and claude; on Windows also in their installers' directories |
+| `src/state.ts` | Recent factories and window bounds as JSON files in `userData` |
+| `src/validate.ts` | Checks for every IPC argument and for navigation targets (pure) |
+| `src/preload.ts` | The bridge: launcher API, or the dashboard's "All factories" button |
+| `src/smoke.ts` | `FOUNDRY_SMOKE=1` self-test |
+| `launcher/` | The first screen (static HTML/CSS/JS, same look as the dashboard) |
+| `scripts/build.mjs` | esbuild: `build/main.mjs` (ESM, core bundled in) and `build/preload.cjs` |
+| `scripts/make-icon.mjs`, `assets/` | The icon, drawn and encoded (PNG, ICO) by the script itself |
+| `scripts/smoke.mjs`, `scripts/install-check.mjs` | Run the self-test / the installer and report failures as annotations |
+| `electron-builder.yml` | NSIS installer, x64, per user, unsigned |
+
+- **Process model.** The engine and the HTTP server run in the main process:
+  `createServer(engine, {host: '127.0.0.1', port: 0, webDir})`, and the window
+  loads `http://127.0.0.1:<port>/`. One factory at a time; opening another, going back
+  to the launcher and quitting all go through the same stop: `server.close()`,
+  `engine.stop()`, `store.close()` (bounded at 15 s), and for the demo the
+  removal of its temp repository. If orders are `running` or `queued` the user
+  is asked first; they resume through the engine's normal recovery.
+- **Build.** The packaged app contains plain JavaScript only: `src/*.ts` is
+  bundled by esbuild, not type-stripped at run time. The main bundle is an ES
+  module (the core uses `import.meta` and loads mock scripts with `import()`).
+  `web/` is shipped next to the app archive (`resources/web`) and served from
+  disk. The demo's verify gate runs `"<Foundry.exe>" --test` with
+  `ELECTRON_RUN_AS_NODE=1` (see Demo), so the app needs no Node installation.
+- **Window security.** `contextIsolation`, `sandbox`, no `nodeIntegration`,
+  no webview. The window may only show the launcher file or the open
+  factory's origin (`navigationAllowed`); other web links open in the default
+  browser, `window.open` is always denied, every permission request is
+  refused. The launcher has a CSP of its own (`default-src 'none'`).
+- **IPC.** `ipcMain.handle` channels `launcher:state`, `launcher:start-demo`,
+  `launcher:choose-repo`, `launcher:inspect`, `launcher:open`,
+  `launcher:remove-recent`, `launcher:open-link`, and `factory:close`. Each
+  checks the sender (top frame of the window, on the launcher URL or on the
+  open factory's origin respectively) and validates its arguments
+  (`validate.ts`); `launcher:open` re-inspects the folder instead of trusting
+  what the page was shown, and `launcher:open-link` takes a name from a fixed
+  table, never a URL. The dashboard page gets no API: the preload script only
+  adds the "All factories" button to its header.
+- **Launcher.** Try the demo (disabled, with the reason, when git is
+  missing); Open a repository (native folder picker, then `inspectRepo`:
+  `ready`, `needs-init` with the plan that `initRepo` would carry out, or
+  `problem` in plain words); recent factories; prerequisites. A program that
+  is installed but not on this process's PATH (installed after login, or
+  Claude Code's `%USERPROFILE%\.local\bin`) is looked up in its installer's
+  directory, which is then appended to the process PATH.
+- **State.** `userData` (`%APPDATA%\Foundry`): `recent-factories.json`,
+  `window-state.json` (a saved position is used only while it is on a
+  connected display), `main.log`. `FOUNDRY_DESKTOP_USER_DATA` moves it (tests).
+  Single instance: a second start focuses the running window.
+- **Menu.** File: Open Repository…, Close Factory, Quit. View: Reload, Toggle
+  Developer Tools. Help: Foundry on GitHub. The window title is
+  `<factory name> — Foundry`.
+- **Self-test.** With `FOUNDRY_SMOKE=1` the app clicks its own "Try the demo"
+  button, waits for the three demo orders to ship (two of them after rework),
+  checks what the dashboard shows, goes back to the launcher, writes
+  `FOUNDRY_SMOKE_RESULT` (JSON: `ok`, `error`, steps, orders, versions) and
+  screenshots, and exits 0 or 1. A packaged Windows app has no console, hence
+  the file. `scripts/smoke.mjs` runs it against the development build or any
+  `Foundry.exe`.
+- **Packaging and release.** electron-builder, NSIS one-click installer for
+  x64, per user (no elevation), Start-menu and desktop shortcuts, uninstaller,
+  `Foundry-Setup-<version>.exe`, appId `com.foundry.app`. Not code-signed.
+  `.github/workflows/release.yml` (tag `v*` or manual, `windows-latest`):
+  core typecheck and tests, desktop typecheck, build, smoke test of
+  `win-unpacked`, silent install with a check of what it created, smoke test
+  of the installed app, then `gh release create/upload` with the built-in
+  token; installer, logs, smoke results and screenshots are also uploaded as
+  workflow artifacts.
+
 ## Tests (`test/`)
 
 `store.test.ts`, `engine.test.ts` (real git in temp dirs, mock runners
@@ -259,7 +424,30 @@ human approve/reject, cancel mid-run, retry, crash recovery, concurrency
 limit, ship merge mode incl. dirty-main refusal), `server.test.ts` (API,
 validation, host/origin checks, static traversal, SSE), `runners.test.ts`
 (command runner, timeout + abort kill, mock; claude-code stream-json parsing
-tested against a fake `claude` executable put first on PATH),
+tested against a fake `claude` program put first on PATH),
 `config.test.ts`.
 
-`npm test` and `npm run typecheck` must both pass.
+`platform.test.ts` covers the platform layer (Windows rules as pure
+functions, plus the real shell / launcher / tree kill of the machine it runs
+on).
+
+`desktop.test.ts` covers the desktop app's Electron-free modules: IPC
+argument and navigation checks, remembered state, the Windows install
+directory lookup, `inspectRepo` / `initRepo`, `openFactory` (serves, refuses a
+second engine, stops cleanly) and `startDemo` (three orders ship, the sample
+repository is removed). The Electron parts are covered by the app's self-test.
+
+The suite is platform-neutral: commands are built from `process.execPath`
+(`test/helpers.ts`: `nodeCmd`, `fileExistsCmd`, `sleepCmd`), stand-in
+programs are installed as an sh launcher on POSIX and a `.cmd` shim on
+Windows (`installProgram`), temp directories are canonical and removed with
+retries after their stores are closed. One test is POSIX-only (a child that
+ignores SIGTERM) and skipped on Windows with that reason.
+
+`npm test` and `npm run typecheck` must both pass, on Linux and on Windows.
+CI (`.github/workflows/ci.yml`): push and pull_request, `ubuntu-latest` +
+`windows-latest`, Node 22 (>= 22.18 checked), `npm ci`, typecheck, tests via
+`scripts/ci-run.mjs` (tees a log; on Windows removes Git Bash's Unix tools
+from PATH). On failure `scripts/ci-annotate.mjs` emits one short `::error::`
+annotation per failing test (recorded by the `scripts/ci-reporter.mjs` test
+reporter; capped) plus the error lines of the typecheck/test logs.

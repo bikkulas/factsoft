@@ -1,0 +1,24 @@
+{
+  "name": "foundry",
+  "productName": "Foundry",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Foundry \u2014 a software factory: work orders in, verified and reviewed commits out.",
+  "author": "Foundry",
+  "type": "module",
+  "main": "build/main.mjs",
+  "scripts": {
+    "icon": "node scripts/make-icon.mjs",
+    "build": "node scripts/build.mjs",
+    "typecheck": "node ../node_modules/typescript/bin/tsc --noEmit -p .",
+    "start": "npm run build && electron .",
+    "smoke": "npm run build && node scripts/smoke.mjs",
+    "pack": "npm run build && electron-builder --dir --publish never",
+    "dist": "npm run build && electron-builder --win nsis --x64 --publish never"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2"
+  }
+}

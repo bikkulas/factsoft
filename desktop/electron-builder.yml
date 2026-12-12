@@ -1,0 +1,54 @@
+# Packaging of the Foundry desktop app (electron-builder).
+# The Windows installer is built by .github/workflows/release.yml on windows-latest.
+appId: com.foundry.app
+productName: Foundry
+copyright: Foundry
+
+directories:
+  output: dist
+  buildResources: assets
+
+# The app itself: the bundled main process and preload (build/), the launcher
+# page and the icon. Nothing from node_modules is needed at run time.
+files:
+  - build/**
+  - launcher/**
+  - assets/icon.png
+  - package.json
+asar: true
+
+# The dashboard, shared with the browser/CLI mode, is served from disk by the
+# app's own HTTP server.
+extraResources:
+  - from: ../web
+    to: web
+
+# The app is not code-signed (there is no certificate): Windows shows its
+# "unknown publisher" warning on first run. Nothing here pretends otherwise.
+forceCodeSigning: false
+publish: null
+electronLanguages: [en-US]
+
+win:
+  icon: assets/icon.ico
+  target:
+    - target: nsis
+      arch: [x64]
+
+nsis:
+  oneClick: true                 # double-click, it installs and starts
+  perMachine: false              # for the current user: no administrator rights needed
+  artifactName: Foundry-Setup-${version}.${ext}
+  shortcutName: Foundry
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  runAfterFinish: true
+  deleteAppDataOnUninstall: false
+  installerIcon: assets/icon.ico
+  uninstallerIcon: assets/icon.ico
+  uninstallDisplayName: Foundry
+
+linux:
+  icon: assets/icon.png
+  category: Development
+  target: [dir]

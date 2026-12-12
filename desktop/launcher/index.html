@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+  <title>Foundry</title>
+  <link rel="stylesheet" href="launcher.css">
+  <script src="launcher.js" defer></script>
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <svg class="hero-mark" viewBox="0 0 24 24" width="52" height="52" aria-hidden="true" focusable="false">
+        <path d="M3 20V10l5 3V10l5 3V6l3-2 3 2v14z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+        <path d="M7 20v-3M12 20v-3M17 20v-3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+      <div>
+        <h1>Foundry</h1>
+        <p class="tagline">A software factory. You describe a change; agents write it, tests and an independent review check it, and what comes out is a finished commit.</p>
+      </div>
+    </header>
+
+    <div class="banner" id="error" role="alert" hidden>
+      <span id="error-text"></span>
+      <button type="button" class="btn btn-small" id="error-dismiss">Dismiss</button>
+    </div>
+
+    <section class="actions" aria-label="Start">
+      <div class="card action">
+        <h2>Try the demo</h2>
+        <p>Watch a factory at work on a small sample project. The agents are scripted, so there is nothing to install or sign in to, and nothing on your computer is changed.</p>
+        <p class="note note-bad" id="demo-note" hidden></p>
+        <button type="button" class="btn btn-primary btn-large" id="demo-btn" disabled>Try the demo</button>
+      </div>
+      <div class="card action">
+        <h2>Open a repository</h2>
+        <p>Choose a project folder on this computer. If it has no factory yet, Foundry shows what it would set up and asks first.</p>
+        <p class="note" id="open-note" hidden></p>
+        <button type="button" class="btn btn-large" id="open-btn" disabled>Open a repository…</button>
+      </div>
+    </section>
+
+    <div class="columns">
+      <section class="card" aria-labelledby="recent-heading">
+        <h2 id="recent-heading">Recent factories</h2>
+        <p class="empty" id="recent-empty">Repositories you open will be listed here.</p>
+        <ul class="recents" id="recents"></ul>
+      </section>
+
+      <section class="card" aria-labelledby="prereq-heading">
+        <div class="card-head">
+          <h2 id="prereq-heading">This computer</h2>
+          <button type="button" class="btn btn-small" id="recheck-btn">Check again</button>
+        </div>
+        <ul class="prereqs">
+          <li class="prereq" id="prereq-git" data-state="checking">
+            <span class="chip" id="git-chip">Checking</span>
+            <div class="prereq-body">
+              <h3>Git</h3>
+              <p id="git-text">Looking for Git…</p>
+              <button type="button" class="btn btn-small" id="git-link" hidden>Get Git for Windows</button>
+            </div>
+          </li>
+          <li class="prereq" id="prereq-claude" data-state="checking">
+            <span class="chip" id="claude-chip">Checking</span>
+            <div class="prereq-body">
+              <h3>Claude Code</h3>
+              <p id="claude-text">Looking for Claude Code…</p>
+              <button type="button" class="btn btn-small" id="claude-link" hidden>Get Claude Code</button>
+            </div>
+          </li>
+        </ul>
+        <p class="hint" id="prereq-hint" hidden>Just installed something? Press “Check again”. If it is still not found, close Foundry and open it again.</p>
+      </section>
+    </div>
+
+    <footer class="foot">
+      <span id="version"></span>
+      <button type="button" class="link" id="repo-link">Foundry on GitHub</button>
+    </footer>
+  </main>
+
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <form method="dialog" class="dialog-body">
+      <h2 id="confirm-title"></h2>
+      <p class="mono path" id="confirm-path"></p>
+      <div id="confirm-problem" class="note note-bad" hidden></div>
+      <div id="confirm-plan" hidden>
+        <p>This repository has no factory yet. Foundry will create:</p>
+        <ul class="plan">
+          <li><span class="mono" id="plan-file"></span><br><span class="muted">The factory’s settings: its stations and the commands that check the work. You can edit this file later.</span></li>
+          <li><span class="mono">.git/info/exclude</span> gets a line for <span class="mono">.foundry/</span><br><span class="muted">So the factory’s own files never end up in your commits.</span></li>
+        </ul>
+        <p class="muted">Your project files are not touched and nothing is committed.</p>
+        <dl class="facts">
+          <div><dt>Stations</dt><dd id="plan-line"></dd></div>
+          <div><dt>Base branch</dt><dd class="mono" id="plan-branch"></dd></div>
+          <div><dt>Checks</dt><dd id="plan-verify"></dd></div>
+        </dl>
+      </div>
+      <ul class="warnings" id="confirm-warnings" hidden></ul>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="confirm-cancel">Cancel</button>
+        <button type="button" class="btn btn-primary" id="confirm-ok"></button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
