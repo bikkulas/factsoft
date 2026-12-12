@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   commandSpawn, envGet, gitPlatformEnv, isWindows, killProcessTree, pidAlive, removePath, resolveCommand, samePath,
@@ -183,21 +183,9 @@ test('killProcessTree stops a child and its grandchild; pidAlive tells', async (
   }
 });
 
-test('removePath removes a tree that holds read-only files (git objects are read-only)', (t) => {
+test('removePath removes a tree that holds read-only files (git objects are read-only)', () => {
   const root = tmpRoot('foundry-remove-');
   try {
-    // For the record in the test output: what this Node's own rmSync does with a read-only file.
-    const probe = join(root, 'probe');
-    mkdirSync(probe);
-    writeFileSync(join(probe, 'file'), 'x');
-    chmodSync(join(probe, 'file'), 0o444);
-    try {
-      rmSync(probe, { recursive: true, force: true });
-      t.diagnostic(`plain rmSync removed a read-only file (node ${process.version}, ${process.platform})`);
-    } catch (err) {
-      t.diagnostic(`plain rmSync failed on a read-only file (node ${process.version}, ${process.platform}): ${(err as Error).message}`);
-    }
-
     const tree = join(root, 'tree');
     mkdirSync(join(tree, 'objects', 'ab'), { recursive: true });
     for (const file of [join(tree, 'objects', 'ab', 'cdef'), join(tree, 'top')]) {

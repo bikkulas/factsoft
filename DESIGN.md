@@ -234,8 +234,8 @@ thing on `windows-latest`.
   git are passed as separate arguments and need no conversion.
 - **Locked and read-only files** — on Windows `removePath` (worktree
   removal, demo cleanup, scratch index), when its first attempt fails, clears
-  the read-only attribute below the path (git's object files have it, and
-  Node 24's `rmSync`, the one in the desktop app, does not clear it) and
+  the read-only attribute below the path (git's object files have it; in the
+  packaged desktop app the demo repository was otherwise left behind) and
   retries for a few seconds while an exiting process lets go; `replaceFile` retries the atomic
   config rename. Every `Store` is closed before its directory is removed:
   an open SQLite file cannot be deleted there.

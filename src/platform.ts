@@ -214,9 +214,11 @@ export function samePath(a: string, b: string): boolean {
 
 /**
  * Removes a file or directory tree. Two things make that fail on Windows:
- * - a read-only file (everything under `.git/objects`) cannot be deleted, and
- *   the `rmSync` of Node 24 (the one inside the desktop app) does not clear the
- *   attribute itself the way Node 22's does;
+ * - a read-only file (everything under `.git/objects`) cannot be deleted
+ *   until the attribute is cleared. Node's own `rmSync` did that in the CI
+ *   runs on Node 22 and 24, but inside the packaged desktop app (Electron's
+ *   build of Node 24) the demo repository was left behind until this
+ *   function cleared the attribute itself;
  * - a file that is still open (a process that is just exiting, a virus
  *   scanner, the search indexer) cannot be deleted either.
  * So when the first attempt fails there, the tree is made writable and the

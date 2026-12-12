@@ -22,8 +22,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         node: [22]
         include:
-          # The desktop app runs the core on Electron's Node 24, whose fs differs
-          # from Node 22's on Windows (rmSync and read-only files).
+          # The desktop app runs the core on Node 24 (the one Electron bundles).
           - os: windows-latest
             node: 24
     steps:
